@@ -1,0 +1,105 @@
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self
+
+import sqlglot
+from pydantic import BaseModel, Field
+from sqlglot.dialects.dialect import Dialect
+from typing_extensions import TypedDict
+
+
+class ColumnInfo(BaseModel):
+    name: str
+    dtype: str
+    visible: bool = True
+    nullable: bool
+    description: str = ""
+    sample_values: list[Any] = Field(default_factory=list)
+
+
+class Relationship(BaseModel):
+    from_cols: list[tuple[str, str]]
+    to_cols: list[tuple[str, str]]
+
+
+class TableInfo(BaseModel):
+    name: str
+    visible: bool = True
+    ddl: str
+    columns: dict[str, ColumnInfo]
+    primary_key: tuple[str, ...]
+    relationships: list[Relationship]
+
+
+type DbComments = dict[str, dict[str, str]]
+
+
+class SchemaCaseMappingTable(TypedDict, extra_items=str):
+    __name__: str
+
+
+type SchemaCaseMapping = dict[str, SchemaCaseMappingTable]
+
+
+class DbInfo(BaseModel):
+    path: Path
+    tables: dict[str, TableInfo]
+
+    def get_mapping_schema(self, dialect: Dialect) -> sqlglot.MappingSchema:
+        return sqlglot.MappingSchema(
+            {table.name: {col.name: col.dtype for col in table.columns.values()} for table in self.tables.values()},
+            dialect=dialect,
+        )
+
+    def get_schema_case_mapping(self) -> SchemaCaseMapping:
+        return {
+            table.name.lower(): SchemaCaseMappingTable(
+                __name__=table.name,
+                **{col.name.lower(): col.name for col in table.columns.values()},
+            )
+            for table in self.tables.values()
+        }
+
+
+class DbDescriptions:
+    def __init__(self, mapping: dict[str, DbComments]):
+        self.mapping = mapping
+
+    def get_db_comments(self, db_id: str) -> DbComments:
+        return self.mapping[db_id]
+
+
+class DatabaseInfos(BaseModel):
+    databases: dict[str, DbInfo]
+
+    @classmethod
+    def load(cls: type[Self], path: Path) -> Self:
+        return cls.model_validate_json(path.read_text())
+
+
+class QueryResultSuccess(BaseModel):
+    success: Literal[True] = True
+    err_msg: None = None
+    output_hash: str
+    output_hash_ex: str
+
+
+class QueryResultFailure(BaseModel):
+    success: Literal[False] = False
+    err_msg: str
+    output_hash: None = None
+    output_hash_ex: None = None
+
+
+class SqlWithResultInfo[R: str | None = str](BaseModel):
+    sql: R
+    result: Annotated[QueryResultSuccess | QueryResultFailure, Field(discriminator="success")]
+
+
+class ExampleEntry(BaseModel):
+    db_id: str
+    question_id: str
+    question: str
+    evidence: str | None = None
+    gold_sql: SqlWithResultInfo
+    processed_sql: SqlWithResultInfo[str | None]
+    extra: dict[str, Any] | None = None
