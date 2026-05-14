@@ -4,6 +4,8 @@ import sqlite3
 import threading
 from pathlib import Path
 
+from sqlslm.models import QueryResultFailure, QueryResultSuccess, SqlWithResultInfo
+
 
 def query_output_hash(output: list[tuple], ignore_order: bool = True, ignore_duplicates: bool = False) -> str:
     if ignore_duplicates:
@@ -45,3 +47,36 @@ def execute_with_timeout(
         raise
     finally:
         timer.cancel()
+
+
+def execute_and_hash_sql(
+    conn: sqlite3.Connection,
+    sql: str,
+    timeout_sec: float | None = None,
+) -> SqlWithResultInfo[str]:
+    """
+    Executes a SQL query, returns the standard hashed result payload,
+    and safely catches execution errors wrapping them in QueryResultFailure.
+    """
+    cursor = conn.cursor()
+    try:
+        if timeout_sec is not None:
+            output = execute_with_timeout(cursor, conn, sql, timeout_sec=timeout_sec)
+        else:
+            cursor.execute(sql)
+            output = cursor.fetchall()
+
+        return SqlWithResultInfo(
+            sql=sql,
+            result=QueryResultSuccess(
+                success=True,
+                output_hash=query_output_hash(output),
+                output_hash_ex=query_output_hash(output, ignore_duplicates=True),
+            ),
+        )
+    except (sqlite3.Error, TimeoutError, Exception) as e:
+        err_msg = f"{type(e).__name__}: {str(e)}"
+        return SqlWithResultInfo(
+            sql=sql,
+            result=QueryResultFailure(err_msg=err_msg),
+        )

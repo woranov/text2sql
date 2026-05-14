@@ -8,7 +8,7 @@ from tqdm.auto import tqdm
 from sqlslm.db_utils import connect_readonly
 from sqlslm.models import ColumnInfo, DatabaseInfos, DbDescriptions, DbInfo, Relationship, TableInfo
 
-from .datasets import BirdDataset, add_parser_arguments
+from .datasets import BirdDataset, add_parser_dataset_arguments
 from .db_descriptions import parse_descriptions
 
 _ONE_TIME_ANALYSIS_COMPLETE_TAG_NAME = ".ANALYSIS_DID_RUN"
@@ -210,7 +210,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", "-f", action="store_true")
-    add_parser_arguments(parser)
+    add_parser_dataset_arguments(parser)
 
     args = parser.parse_args()
 

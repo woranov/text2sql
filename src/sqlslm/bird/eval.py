@@ -12,7 +12,7 @@ from typing_extensions import TypedDict
 
 from sqlslm.db_utils import connect_readonly, query_output_hash
 
-from .datasets import BIRD_DEV_NEW, BirdDataset, add_parser_arguments
+from .datasets import BIRD_DEV_NEW, BirdDataset, add_parser_dataset_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +153,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
 
-    add_parser_arguments(parser)
+    add_parser_dataset_arguments(parser)
     parser.add_argument("--force", "-f", action="store_true")
 
     args = parser.parse_args()

@@ -92,7 +92,7 @@ BIRD_TRAIN_REVISQL = BirdDataset(
 )
 
 
-def add_parser_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs):
+def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs):
     dataset_map = {
         "train": BIRD_TRAIN_FILTERED,
         "train-verified": BIRD_TRAIN_REVISQL,
