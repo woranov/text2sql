@@ -91,7 +91,7 @@ class QueryResultFailure(BaseModel):
     output_hash_ex: None = None
 
 
-class SqlWithResultInfo[R: str | None = str](BaseModel):
+class SqlWithResultInfo[R: str | None](BaseModel):
     sql: R
     result: Annotated[QueryResultSuccess | QueryResultFailure, Field(discriminator="success")]
 
@@ -114,7 +114,7 @@ class ExampleEntry(BaseModel):
 
     original_question: str
     original_evidence: str | None = None
-    original_sql: SqlWithResultInfo
+    original_sql: SqlWithResultInfo[str]
 
     revisions: list[PipelineRevision] = Field(default_factory=list)
     extra: dict[str, Any] | None = None
