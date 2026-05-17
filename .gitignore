@@ -25,5 +25,6 @@ datasets/*.jsonl
 datasets/*.json
 
 scratch/
+backup/
 
 .env

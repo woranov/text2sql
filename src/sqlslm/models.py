@@ -31,6 +31,7 @@ class TableInfo(BaseModel):
 
 
 type DbComments = dict[str, dict[str, str]]
+"`table_name` -> `column_name` -> `comment`"
 
 
 class SchemaCaseMappingTable(TypedDict, extra_items=str):
@@ -95,11 +96,25 @@ class SqlWithResultInfo[R: str | None = str](BaseModel):
     result: Annotated[QueryResultSuccess | QueryResultFailure, Field(discriminator="success")]
 
 
+class PipelineRevision(BaseModel):
+    step_name: str
+    applied: bool
+    metadata: dict[str, Any] | None = None
+
+
 class ExampleEntry(BaseModel):
     db_id: str
     question_id: str
+    original_question_id: str
+    # dataset_source: str
+
     question: str
     evidence: str | None = None
-    gold_sql: SqlWithResultInfo
-    processed_sql: SqlWithResultInfo[str | None]
+    current_sql: SqlWithResultInfo[str | None]
+
+    original_question: str
+    original_evidence: str | None = None
+    original_sql: SqlWithResultInfo
+
+    revisions: list[PipelineRevision] = Field(default_factory=list)
     extra: dict[str, Any] | None = None

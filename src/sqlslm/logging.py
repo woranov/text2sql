@@ -1,4 +1,7 @@
 import logging
+from collections.abc import Callable
+
+from tqdm.contrib.logging import logging_redirect_tqdm
 
 
 def configure_logging(level: int = logging.INFO, format_string: str | None = None) -> None:
@@ -15,3 +18,11 @@ def configure_logging(level: int = logging.INFO, format_string: str | None = Non
     project_logger.setLevel(level)
 
     logging.getLogger("__main__").setLevel(level)
+
+
+def redirect_logging_to_tqdm[**P, R](fun: Callable[P, R]) -> Callable[P, R]:
+    def inner(*args: P.args, **kwargs: P.kwargs) -> R:
+        with logging_redirect_tqdm():
+            return fun(*args, **kwargs)
+
+    return inner

@@ -80,3 +80,20 @@ def execute_and_hash_sql(
             sql=sql,
             result=QueryResultFailure(err_msg=err_msg),
         )
+
+
+def execute_and_verify(
+    candidate_sql: str,
+    original_sql_result: SqlWithResultInfo,
+    conn: sqlite3.Connection,
+    timeout_sec: float | None = None,
+) -> tuple[SqlWithResultInfo[str], bool]:
+    candidate_res = execute_and_hash_sql(conn, candidate_sql, timeout_sec=timeout_sec)
+
+    if not candidate_res.result.success:
+        return candidate_res, False
+
+    if not original_sql_result.result.success:
+        return candidate_res, False
+
+    return candidate_res, candidate_res.result.output_hash == original_sql_result.result.output_hash
