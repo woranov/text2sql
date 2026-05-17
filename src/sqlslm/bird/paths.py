@@ -1,8 +1,8 @@
-from pathlib import Path
+from sqlslm.config import DATA_ROOT
 
-PROCESSED_DIR = Path("data/processed")
-REFINED_DIR = Path("data/refined")
-BATCHES_DIR = Path("data/batches")
+PROCESSED_DIR = DATA_ROOT / "data/processed"
+REFINED_DIR = DATA_ROOT / "data/refined"
+BATCHES_DIR = DATA_ROOT / "data/batches"
 
 DEFAULT_FILTERED_PROCESSED_PATH = PROCESSED_DIR / "bird-train-filtered/processed.jsonl"
 DEFAULT_REVISQL_PROCESSED_PATH = PROCESSED_DIR / "bird-train-revisql/processed.jsonl"

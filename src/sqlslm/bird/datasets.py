@@ -2,7 +2,9 @@ import argparse
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-BIRD_DIR = Path("datasets/bird-bench")
+from sqlslm.config import DATA_ROOT
+
+BIRD_DIR = DATA_ROOT / "datasets/bird-bench"
 BIRD_TRAIN_ORIGINAL_DIR = BIRD_DIR / "bird_train_original"
 BIRD_TRAIN_FILTERED_DIR = BIRD_DIR / "bird_train_filtered_annotations"
 BIRD_TRAIN_REVISQL_DIR = BIRD_DIR / "bird_train_revisql_annotations"
@@ -11,7 +13,7 @@ BIRD_DEV_NEW_DIR = BIRD_DIR / "bird_dev_20251106_annotations"
 BIRD_DEV_MINI_DIR = BIRD_DIR / "bird_dev_mini_annotations"
 BIRD_DEV_ARCWISE_DIR = BIRD_DIR / "bird_dev_arcwise_annotations"
 
-BIRD_OUTPUTS_DIR = Path("data/processed")
+BIRD_OUTPUTS_DIR = DATA_ROOT / "data/processed"
 
 
 class BirdDatabases(NamedTuple):
