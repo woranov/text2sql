@@ -13,7 +13,9 @@ else:
     try:
         from google.colab import userdata  # pyright: ignore[reportMissingImports]
     except ImportError:
-        DATA_ROOT = Path.cwd()
+        from sqlslm import ROOT_DIR
+
+        DATA_ROOT = ROOT_DIR.parent.parent
     else:
         try:
             DATA_ROOT = Path(userdata.get("DATA_ROOT"))
