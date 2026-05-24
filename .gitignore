@@ -26,5 +26,6 @@ datasets/*.json
 
 scratch/
 backup/
+*qdrant/
 
 .env
