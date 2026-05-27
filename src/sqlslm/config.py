@@ -2,22 +2,42 @@ import os
 import sys
 from pathlib import Path
 
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
 IN_COLAB = "google.colab" in sys.modules
 _ENV_DATA_ROOT = os.getenv("DATA_ROOT")
+_ENV_QDRANT_URL = os.getenv("QDRANT_URL") or os.getenv("QDRANT_PATH")  # Support both env vars
 
-DATA_ROOT: Path
 
-if _ENV_DATA_ROOT is not None:
-    DATA_ROOT = Path(_ENV_DATA_ROOT)
-else:
-    try:
-        from google.colab import userdata  # pyright: ignore[reportMissingImports]
-    except ImportError:
-        from sqlslm import ROOT_DIR
-
-        DATA_ROOT = ROOT_DIR.parent.parent
+def _get_data_root() -> Path:
+    if _ENV_DATA_ROOT is not None:
+        return Path(_ENV_DATA_ROOT)
     else:
         try:
-            DATA_ROOT = Path(userdata.get("DATA_ROOT"))
-        except userdata.SecretNotFoundError:
-            DATA_ROOT = Path("/content/drive/MyDrive/masters-thesis/repo-data")
+            from google.colab import userdata  # pyright: ignore[reportMissingImports]
+        except ImportError:
+            from sqlslm import ROOT_DIR
+
+            return ROOT_DIR.parent.parent
+        else:
+            try:
+                return Path(userdata.get("DATA_ROOT"))
+            except userdata.SecretNotFoundError:
+                return Path("/content/drive/MyDrive/masters-thesis/repo-data")
+
+
+def _get_qdrant_url() -> str:
+    """Return Qdrant URL/path. Supports file paths, file:// URIs, and http(s):// URLs."""
+    if _ENV_QDRANT_URL is not None:
+        return _ENV_QDRANT_URL
+    else:
+        return str(_get_data_root() / "schema_descriptions_qdrant")
+
+
+class Config(BaseSettings):
+    data_root: Path = Field(default_factory=_get_data_root)
+    qdrant_url: str = Field(default_factory=_get_qdrant_url)
+
+
+config = Config()

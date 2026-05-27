@@ -3,9 +3,19 @@ from qdrant_client import QdrantClient, models
 
 from sqlslm.bird import db_metadata
 from sqlslm.bird.datasets import BIRD_TRAIN_REVISQL
+from sqlslm.config import config
 from sqlslm.models import DatabaseInfos, DbInfo
 
-client = QdrantClient(path="./schema_descriptions_qdrant")
+
+def _create_qdrant_client(qdrant_url: str) -> QdrantClient:
+    """Create QdrantClient from URL/path. Supports file paths, file:// URIs, and http(s):// URLs."""
+    if qdrant_url.startswith(("http://", "https://")):
+        return QdrantClient(url=qdrant_url)
+    else:
+        return QdrantClient(path=qdrant_url)
+
+
+client = _create_qdrant_client(config.qdrant_url)
 COLLECTION_NAME = "agent_schema_registry"
 
 DENSE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
@@ -29,6 +39,10 @@ if not client.collection_exists(COLLECTION_NAME):
         },
         sparse_vectors_config={"sparse": models.SparseVectorParams()},
     )
+
+collection = client.get_collection(COLLECTION_NAME)
+if collection.points_count == 0:
+    needs_seeding = True
 
 
 def ingest_schema(db_info: DbInfo):
