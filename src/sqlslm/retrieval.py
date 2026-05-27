@@ -1,3 +1,5 @@
+import os
+
 from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
 
@@ -10,22 +12,20 @@ from sqlslm.models import DatabaseInfos, DbInfo
 def _create_qdrant_client(qdrant_url: str) -> QdrantClient:
     """Create QdrantClient from URL/path. Supports file paths, file:// URIs, and http(s):// URLs."""
     if qdrant_url.startswith(("http://", "https://")):
-        return QdrantClient(url=qdrant_url)
+        return QdrantClient(url=qdrant_url, api_key=os.getenv("QDRANT_API_KEY"))  # pyright: ignore[reportArgumentType]
     else:
         return QdrantClient(path=qdrant_url)
 
 
-client = _create_qdrant_client(config.qdrant_url)
+client = _create_qdrant_client(config.QDRANT_URI)
 COLLECTION_NAME = "agent_schema_registry"
 
-DENSE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-SPARSE_MODEL = "prithivida/Splade_PP_en_v1"
 
-dense_model = TextEmbedding(model_name=DENSE_MODEL)
-sparse_model = SparseTextEmbedding(model_name=SPARSE_MODEL)
+dense_model = TextEmbedding(model_name=config.EMBEDDING_DENSE_MODEL)
+sparse_model = SparseTextEmbedding(model_name=config.EMBEDDING_SPARSE_MODEL)
 
-client.set_model(DENSE_MODEL)
-client.set_sparse_model(SPARSE_MODEL)
+client.set_model(config.EMBEDDING_DENSE_MODEL)
+client.set_sparse_model(config.EMBEDDING_SPARSE_MODEL)
 
 needs_seeding = False
 
@@ -35,7 +35,9 @@ if not client.collection_exists(COLLECTION_NAME):
     client.create_collection(
         collection_name=COLLECTION_NAME,
         vectors_config={
-            "dense": models.VectorParams(size=client.get_embedding_size(DENSE_MODEL), distance=models.Distance.COSINE)
+            "dense": models.VectorParams(
+                size=client.get_embedding_size(dense_model.model_name), distance=models.Distance.COSINE
+            )
         },
         sparse_vectors_config={"sparse": models.SparseVectorParams()},
     )
@@ -66,8 +68,8 @@ def ingest_schema(db_info: DbInfo):
                 "raw_text": text_to_embed,
             }
 
-            dense_doc = models.Document(text=text_to_embed, model=DENSE_MODEL)
-            sparse_doc = models.Document(text=text_to_embed, model=SPARSE_MODEL)
+            dense_doc = models.Document(text=text_to_embed, model=dense_model.model_name)
+            sparse_doc = models.Document(text=text_to_embed, model=sparse_model.model_name)
 
             hybrid_documents.append({"dense": dense_doc, "sparse": sparse_doc})
 

@@ -4,7 +4,7 @@ from typing import Literal, NamedTuple
 
 from sqlslm.config import config
 
-BIRD_DIR = config.data_root / "datasets/bird-bench"
+BIRD_DIR = config.DATA_ROOT / "datasets/bird-bench"
 BIRD_TRAIN_ORIGINAL_DIR = BIRD_DIR / "bird_train_original"
 BIRD_TRAIN_FILTERED_DIR = BIRD_DIR / "bird_train_filtered_annotations"
 BIRD_TRAIN_REVISQL_DIR = BIRD_DIR / "bird_train_revisql_annotations"
@@ -13,7 +13,7 @@ BIRD_DEV_NEW_DIR = BIRD_DIR / "bird_dev_20251106_annotations"
 BIRD_DEV_MINI_DIR = BIRD_DIR / "bird_dev_mini_annotations"
 BIRD_DEV_ARCWISE_DIR = BIRD_DIR / "bird_dev_arcwise_annotations"
 
-BIRD_OUTPUTS_DIR = config.data_root / "data/processed"
+BIRD_OUTPUTS_DIR = config.DATA_ROOT / "data/processed"
 
 
 class BirdDatabases(NamedTuple):

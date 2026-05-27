@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 IN_COLAB = "google.colab" in sys.modules
 _ENV_DATA_ROOT = os.getenv("DATA_ROOT")
@@ -36,8 +36,12 @@ def _get_qdrant_url() -> str:
 
 
 class Config(BaseSettings):
-    data_root: Path = Field(default_factory=_get_data_root)
-    qdrant_url: str = Field(default_factory=_get_qdrant_url)
+    model_config = SettingsConfigDict(extra="ignore", env_file=".env", env_file_encoding="utf-8")
+
+    DATA_ROOT: Path = Field(default_factory=_get_data_root)
+    QDRANT_URI: str = Field(default_factory=_get_qdrant_url)
+    EMBEDDING_DENSE_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
+    EMBEDDING_SPARSE_MODEL: str = "prithivida/Splade_PP_en_v1"
 
 
 config = Config()
