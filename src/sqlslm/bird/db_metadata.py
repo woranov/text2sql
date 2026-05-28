@@ -26,6 +26,7 @@ def ensure_table_analysis_ran(databases_path: Path):
     for db_path in databases_path.glob("**/*.sqlite"):
         with sqlite3.connect(db_path) as conn:
             conn.execute("ANALYZE")
+            conn.execute("PRAGMA optimize")
 
     tag_file_location.touch()
 
@@ -159,22 +160,25 @@ def _create_db_info(db_path: Path, descriptions: DbDescriptions, visibility: dic
 
             table_infos[table_name].relationships = relationships
 
-        return DbInfo(path=db_path, tables=table_infos)
+        return DbInfo(db_id=db_id, tables=table_infos)
 
 
-def _load_or_create_db_metadata(path: Path, databases_path: Path, db_descriptions: DbDescriptions):
-    ensure_table_analysis_ran(databases_path)
+def _load_or_create_db_metadata(path: Path, dataset: BirdDataset, db_descriptions: DbDescriptions):
+    ensure_table_analysis_ran(dataset.databases.databases_path)
 
     if path.exists():
         return DatabaseInfos.model_validate_json(path.read_text())
 
-    visibility = get_visible(databases_path)
+    visibility = get_visible(dataset.databases.databases_path)
 
     self = DatabaseInfos(
+        dataset_name=dataset.name,
         databases={
-            db_path.stem: _create_db_info(db_path, descriptions=db_descriptions, visibility=visibility[db_path.stem])
-            for db_path in tqdm(list(databases_path.glob("**/*.sqlite")))
-        }
+            db_path.stem: _create_db_info(
+                db_path=db_path, descriptions=db_descriptions, visibility=visibility[db_path.stem]
+            )
+            for db_path in tqdm(list(dataset.databases.databases_path.glob("**/*.sqlite")))
+        },
     )
     path.write_text(self.model_dump_json(indent=2))
     logger.debug("Saved database info to %s", path)
@@ -187,9 +191,7 @@ def load_or_create_db_metadata(dataset: BirdDataset, path: Path | None = None) -
         path = dataset.databases.meta_output_path
 
     db_descriptions = parse_descriptions(dataset.databases)
-    return _load_or_create_db_metadata(
-        path, databases_path=dataset.databases.databases_path, db_descriptions=db_descriptions
-    )
+    return _load_or_create_db_metadata(path, dataset=dataset, db_descriptions=db_descriptions)
 
 
 if __name__ == "__main__":

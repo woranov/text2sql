@@ -95,27 +95,31 @@ BIRD_TRAIN_REVISQL = BirdDataset(
 )
 
 
-def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs):
-    dataset_map = {
-        "train": BIRD_TRAIN_FILTERED,
-        "train-verified": BIRD_TRAIN_REVISQL,
-        "dev": BIRD_DEV_NEW,
-        "dev-verified": BIRD_DEV_ARCWISE,
-        "dev-mini": BIRD_DEV_MINI,
-        "train-original": BIRD_TRAIN_ORIGINAL,
-        "train-filtered": BIRD_TRAIN_FILTERED,
-        "dev-20240627": BIRD_DEV_ORIGINAL,
-        "dev-20251106": BIRD_DEV_NEW,
-    }
+dataset_map_user = {
+    "train": BIRD_TRAIN_FILTERED,
+    "train-verified": BIRD_TRAIN_REVISQL,
+    "dev": BIRD_DEV_NEW,
+    "dev-verified": BIRD_DEV_ARCWISE,
+    "dev-mini": BIRD_DEV_MINI,
+    "train-original": BIRD_TRAIN_ORIGINAL,
+    "train-filtered": BIRD_TRAIN_FILTERED,
+    "dev-20240627": BIRD_DEV_ORIGINAL,
+    "dev-20251106": BIRD_DEV_NEW,
+}
 
+
+dataset_map = {dataset.name: dataset for dataset in dataset_map_user.values()}
+
+
+def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs):
     class ResolveDatasetAction(argparse.Action):
         def __call__(self, parser, namespace, values, option_string=None):
             assert isinstance(values, str)
-            setattr(namespace, self.dest, dataset_map[values])
+            setattr(namespace, self.dest, dataset_map_user[values])
 
     parser.add_argument(
         "--dataset",
-        choices=list(dataset_map.keys()),
+        choices=list(dataset_map_user.keys()),
         action=ResolveDatasetAction,
         help="the dataset to use",
         required="default" not in add_argument_kwargs,

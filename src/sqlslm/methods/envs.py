@@ -1,0 +1,137 @@
+import queue
+import sqlite3
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+from sqlslm.db_utils import connect_readonly, execute_with_timeout
+from sqlslm.models import DatabaseInfos, DbInfo
+
+if TYPE_CHECKING:
+    from sqlslm.retrieval import ColumnPayload
+
+
+class DbPool:
+    def __init__(self, max_connections: int, db_path: str):
+        self.max_connections = max_connections
+        self.db_path = db_path
+        self.pool = queue.Queue[sqlite3.Connection](maxsize=max_connections)
+        for _ in range(max_connections):
+            self.pool.put(self._create_connection())
+
+    def _create_connection(self):
+        conn = connect_readonly(Path(self.db_path))
+        # Set cache size to 100MB (negative value means KB)
+        conn.execute("PRAGMA cache_size=-100000;")
+        # Allow memory-mapping up to 2GB
+        conn.execute("PRAGMA mmap_size=2147483648;")
+        return conn
+
+    def acquire(self) -> sqlite3.Connection:
+        return self.pool.get()
+
+    def release(self, conn: sqlite3.Connection):
+        self.pool.put(conn)
+
+    def close(self):
+        while not self.pool.empty():
+            conn = self.pool.get()
+            conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+    def __repr__(self):
+        return f"<DbPool db_path={self.db_path} max_connections={self.max_connections}>"
+
+
+class CrossDbPool:
+    def __init__(self):
+        self._pools: dict[str, DbPool] = {}
+        self._lock = threading.Lock()
+
+    def _get_db_pool(self, db_path, max_connections=8):
+        with self._lock:
+            if db_path not in self._pools:
+                self._pools[db_path] = DbPool(
+                    max_connections=max_connections,
+                    db_path=db_path,
+                )
+            return self._pools[db_path]
+
+    def acquire(self, db_path: str) -> sqlite3.Connection:
+        return self._get_db_pool(db_path).acquire()
+
+    def release(self, db_path: str, conn: sqlite3.Connection):
+        pool = self._get_db_pool(db_path)
+        pool.release(conn)
+
+    def close(self):
+        for pool in self._pools.values():
+            pool.close()
+
+        self._pools.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+    def __repr__(self):
+        return f"<CrossDbPool pools={list(self._pools.keys())}>"
+
+
+class DbEnvironment:
+    def __init__(self, *dataset_db_infos: DatabaseInfos):
+        self.cross_db_pool = CrossDbPool()
+        self.db_infos = {
+            db_id: db_info for db_infos in dataset_db_infos for db_id, db_info in db_infos.databases.items()
+        }
+        self.db_id_to_collection = {db_id: db_infos for db_infos in dataset_db_infos for db_id in db_infos.databases}
+
+    def get_db_info(self, db_id: str) -> DbInfo:
+        return self.db_infos[db_id]
+
+    def execute_query(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
+        db_info = self.get_db_info(db_id)
+        db_source = self.db_id_to_collection[db_id].get_dataset()
+
+        with self.cross_db_pool.acquire(str(db_info.get_path(base_path=db_source.databases.databases_path))) as conn:
+            cursor = conn.cursor()
+            return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
+
+    def close(self):
+        self.cross_db_pool.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+class SemanticSearchEnvironment:
+    def __init__(self):
+        from sqlslm.retrieval import client, retrieve_schema_elements
+
+        self.client = client
+        self.retriev_fn = retrieve_schema_elements
+
+    def search(self, query: str, target_db_id: str, target_table_name: str | None = None) -> list[ColumnPayload]:
+        points = self.retriev_fn(
+            client=self.client, query=query, target_db_id=target_db_id, target_table_name=target_table_name
+        )
+        return [cast("ColumnPayload", point.payload) for point in points]

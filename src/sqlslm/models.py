@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 from sqlglot.dialects.dialect import Dialect
 from typing_extensions import TypedDict
 
+from sqlslm.bird import datasets
+
 
 class ColumnInfo(BaseModel):
     name: str
@@ -42,8 +44,11 @@ type SchemaCaseMapping = dict[str, SchemaCaseMappingTable]
 
 
 class DbInfo(BaseModel):
-    path: Path
+    db_id: str
     tables: dict[str, TableInfo]
+
+    def get_path(self, base_path: Path) -> Path:
+        return base_path / self.db_id / f"{self.db_id}.sqlite"
 
     def get_mapping_schema(self, dialect: Dialect) -> sqlglot.MappingSchema:
         return sqlglot.MappingSchema(
@@ -70,7 +75,16 @@ class DbDescriptions:
 
 
 class DatabaseInfos(BaseModel):
+    dataset_name: str
     databases: dict[str, DbInfo]
+
+    def get_dataset(self) -> datasets.BirdDataset:
+        return datasets.dataset_map[self.dataset_name]
+
+    @property
+    def base_path(self) -> Path:
+        resolved_dataset = datasets.dataset_map[self.dataset_name]
+        return resolved_dataset.databases.databases_path
 
     @classmethod
     def load(cls: type[Self], path: Path) -> Self:

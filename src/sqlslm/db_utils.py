@@ -23,20 +23,22 @@ def query_output_hash_bird_ex(output: list[tuple]) -> str:
 
 
 def connect_readonly(db_path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
 
 
 def execute_with_timeout(
     cursor: sqlite3.Cursor,
     connection: sqlite3.Connection,
     query: str,
-    timeout_sec: float = 60.0,
+    timeout_sec: float | None = 60.0,
 ) -> list[tuple]:
     def interrupt_query():
         connection.interrupt()
 
-    timer = threading.Timer(timeout_sec, interrupt_query)
-    timer.start()
+    timer = None
+    if timeout_sec is not None:
+        timer = threading.Timer(timeout_sec, interrupt_query)
+        timer.start()
 
     try:
         cursor.execute(query)
@@ -46,7 +48,8 @@ def execute_with_timeout(
             raise TimeoutError(f"Query execution exceeded {timeout_sec} seconds.") from e
         raise
     finally:
-        timer.cancel()
+        if timer is not None:
+            timer.cancel()
 
 
 def execute_and_hash_sql(

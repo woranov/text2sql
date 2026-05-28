@@ -1,5 +1,6 @@
 import os
 import uuid
+from typing import TypedDict
 
 from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
@@ -57,6 +58,16 @@ if not client.collection_exists(COLLECTION_NAME):
 collection = client.get_collection(COLLECTION_NAME)
 
 
+# TODO: add sample values
+class ColumnPayload(TypedDict):
+    db_id: str
+    table_name: str
+    column_name: str
+    dtype: str
+    is_primary_key: bool
+    raw_text: str
+
+
 def get_all_collection_ids(client, collection_name: str, batch_size: int = 10000) -> set:
     existing_ids = set()
     next_page_offset = None
@@ -88,8 +99,9 @@ def ingest_all(db_infos: DatabaseInfos):
 
     existing_ids = get_all_collection_ids(client, COLLECTION_NAME)
 
+    print("Ingesting documents...")
     for db_info in db_infos.databases.values():
-        db_id = db_info.path.stem
+        db_id = db_info.db_id
 
         for table_name, table_info in db_info.tables.items():
             for col_name, col_info in table_info.columns.items():
@@ -104,14 +116,14 @@ def ingest_all(db_infos: DatabaseInfos):
                     f"Database: {db_id} | Table: {table_name} | Column: {col_name}\nDescription: {col_info.description}"
                 )
 
-                payload = {
-                    "db_id": db_id,
-                    "table_name": table_name,
-                    "column_name": col_name,
-                    "dtype": col_info.dtype,
-                    "is_primary_key": col_name in table_info.primary_key,
-                    "raw_text": text_to_embed,
-                }
+                payload = ColumnPayload(
+                    db_id=db_id,
+                    table_name=table_name,
+                    column_name=col_name,
+                    dtype=col_info.dtype,
+                    is_primary_key=col_name in table_info.primary_key,
+                    raw_text=text_to_embed,
+                )
 
                 dense_doc = models.Document(text=text_to_embed, model=config.EMBEDDING_DENSE_MODEL)
                 sparse_doc = models.Document(text=text_to_embed, model=config.EMBEDDING_SPARSE_MODEL)
