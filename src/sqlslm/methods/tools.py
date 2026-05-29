@@ -6,7 +6,7 @@ from langchain.tools import BaseTool, tool
 from langchain_core.tools import BaseToolkit, StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from sqlslm.methods.db_schema import _micro_col_info
+from sqlslm.methods.db_schema import get_detailed_column_info, quote_identifier
 
 from .state import CustomState
 
@@ -79,9 +79,10 @@ def get_column_info(columns: list[str], *, runtime: ToolRuntime):
         try:
             col_info = db_info.tables[tbl].columns[col]
         except KeyError:
-            out.append(f"- Warning: Column {tbl}.{col} not found in database schema.")
+            col_fqn = quote_identifier(f"{tbl}.{col}")
+            out.append(f"- Warning: Column {col_fqn} not found in database schema.")
         else:
-            out.append(_micro_col_info(col_info))
+            out.append(get_detailed_column_info(col_info))
 
     return "\n".join(out)
 
