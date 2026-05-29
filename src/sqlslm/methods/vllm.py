@@ -1,0 +1,340 @@
+import asyncio
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Queue
+from typing import Any
+
+import orjson
+import pyarrow as pa
+import pyarrow.parquet as pq
+from transformers import AutoTokenizer
+from vllm import SamplingParams
+from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.async_llm_engine import AsyncLLMEngine
+from vllm.entrypoints.openai.engine.protocol import ToolCall
+from vllm.tokenizers import TokenizerLike
+from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+
+from sqlslm import models
+from sqlslm.methods.config import Config, Runtime
+from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
+from sqlslm.methods.prompts import format_system_prompt, format_user_prompt
+from sqlslm.methods.state import CustomState
+from sqlslm.methods.tools import SimpleTool, Toolkit
+
+dataset_schema = pa.schema(
+    [
+        pa.field("question_id", pa.string()),
+        pa.field("total_turns", pa.int32()),
+        pa.field(
+            "messages",
+            pa.list_(
+                pa.struct(
+                    [
+                        pa.field("role", pa.string()),
+                        pa.field("content", pa.string()),
+                        pa.field("tool_call_id", pa.string(), nullable=True),
+                        pa.field(
+                            "called_tools",
+                            pa.list_(
+                                pa.struct(
+                                    [
+                                        pa.field("id", pa.string()),
+                                        pa.field("name", pa.string()),
+                                        pa.field("arguments", pa.string()),
+                                    ]
+                                )
+                            ),
+                            nullable=True,
+                        ),
+                    ]
+                )
+            ),
+        ),
+    ]
+)
+
+
+class ToolDispatcher:
+    def __init__(self, toolkit: Toolkit):
+        self._toolkit = toolkit
+        self._tools = {tool.name: tool for tool in toolkit.get_simple_tools()}
+
+    def _dispatch_prepare(self, tool_call: ToolCall) -> tuple[SimpleTool, dict[str, Any]]:
+        tool = self._tools.get(tool_call.function.name)
+        if tool is None:
+            raise ValueError(f"Error: {tool_call.function.name} is not a valid tool.")
+
+        try:
+            kwargs = orjson.loads(tool_call.function.arguments)
+        except orjson.JSONDecodeError:
+            raise ValueError(f"Error: Failed to parse arguments for tool {tool_call.function.name}.")
+
+        return tool, kwargs
+
+    def dispatch(self, tool_call: ToolCall, state: CustomState) -> str:
+        try:
+            tool, kwargs = self._dispatch_prepare(tool_call)
+        except ValueError as e:
+            return str(e)
+
+        tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
+        try:
+            return tool.run(runtime=tool_runtime, **kwargs)
+        except Exception as e:
+            return str(f"Error: Failed to execute tool {tool_call.function.name} with error: {e}")
+
+    async def dispatch_async(self, tool_call: ToolCall, state: CustomState) -> str:
+        try:
+            tool, kwargs = self._dispatch_prepare(tool_call)
+        except ValueError as e:
+            return str(e)
+
+        tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
+        try:
+            return await tool.run_async(runtime=tool_runtime, **kwargs)
+        except Exception as e:
+            return str(f"Error: Failed to execute tool {tool_call.function.name} with error: {e}")
+
+
+def parquet_writer_worker(write_queue: Queue, output_dir: Path, schema: pa.Schema):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    chunk_idx = 0
+
+    while True:
+        batch_results = write_queue.get()
+        if batch_results is None:
+            write_queue.task_done()
+            break
+
+        if batch_results:
+            table = pa.Table.from_pylist(batch_results, schema=schema)
+            file_path = output_dir / f"chunk_{chunk_idx:04d}.parquet"
+            pq.write_table(table, file_path)
+            print(f"Saved {len(batch_results)} training instances to {file_path}")
+            chunk_idx += 1
+
+        write_queue.task_done()
+
+
+# as per https://huggingface.co/Qwen/Qwen3.5-9B
+
+QWEN3_5_THINKING_GENERAL_PARAMS = SamplingParams(
+    temperature=1.0,
+    top_p=0.95,
+    top_k=20,
+    min_p=0.0,
+    presence_penalty=1.5,
+    repetition_penalty=1.0,
+    max_tokens=8192,
+)
+
+QWEN3_5_THINKING_CODING_PARAMS = SamplingParams(
+    temperature=0.6,
+    top_p=0.95,
+    top_k=20,
+    min_p=0.0,
+    presence_penalty=0.0,
+    repetition_penalty=1.0,
+    max_tokens=8192,
+)
+
+QWEN3_5_NON_THINKING_GENERAL_PARAMS = SamplingParams(
+    temperature=0.7,
+    top_p=0.8,
+    top_k=20,
+    min_p=0.0,
+    presence_penalty=1.5,
+    repetition_penalty=1.0,
+    max_tokens=8192,
+)
+
+QWEN3_5_NON_THINKING_REASONING_PARAMS = SamplingParams(
+    temperature=1.0,
+    top_p=0.95,
+    top_k=20,
+    min_p=0.0,
+    presence_penalty=1.5,
+    repetition_penalty=1.0,
+    max_tokens=8192,
+)
+
+
+@dataclass(kw_only=True)
+class VLLMConfig:
+    engine_args: AsyncEngineArgs
+    sampling_params: SamplingParams = QWEN3_5_NON_THINKING_REASONING_PARAMS
+    max_concurrent_entries: int
+    chunk_size: int
+    output_dir: Path
+
+
+async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
+    if isinstance(config.data, Path):
+        dataset = [
+            models.ExampleEntry.model_validate_json(line, strict=False) for line in config.data.read_text().splitlines()
+        ]
+    else:
+        dataset = config.data
+
+    semaphore = asyncio.Semaphore(vllm_config.max_concurrent_entries)
+
+    save_queue = Queue()
+    writer_thread = threading.Thread(
+        target=parquet_writer_worker, args=(save_queue, vllm_config.output_dir, dataset_schema)
+    )
+    writer_thread.start()
+
+    engine = AsyncLLMEngine.from_engine_args(vllm_config.engine_args)
+    sampling_params = vllm_config.sampling_params
+    tokenizer = AutoTokenizer.from_pretrained(vllm_config.engine_args.model, trust_remote_code=True)
+    chunk_size = vllm_config.chunk_size
+
+    current_chunk = []
+
+    async def bounded_process(entry):
+        async with semaphore:
+            result = await process_entry(
+                example=entry,
+                config=config,
+                engine=engine,
+                sampling_params=sampling_params,
+                tokenizer=tokenizer,
+            )
+            current_chunk.append(result)
+
+            if len(current_chunk) >= chunk_size:
+                chunk_to_flush = list(current_chunk)
+                current_chunk.clear()
+                await asyncio.to_thread(save_queue.put, chunk_to_flush)
+
+    tasks = [bounded_process(entry) for entry in dataset]
+    await asyncio.gather(*tasks)
+
+    if current_chunk:
+        await asyncio.to_thread(save_queue.put, current_chunk)
+
+    await asyncio.to_thread(save_queue.put, None)
+    await asyncio.to_thread(save_queue.join)
+    writer_thread.join()
+
+
+async def process_entry(
+    config: Config,
+    engine: AsyncLLMEngine,
+    sampling_params: SamplingParams,
+    tokenizer: TokenizerLike,
+    example: models.ExampleEntry,
+):
+    state = config.create_state(example)
+    tool_parser = Qwen3CoderToolParser(
+        tokenizer=tokenizer, tools=[tool.to_vllm() for tool in config.tools.get_simple_tools()]
+    )
+    tool_dispatcher = ToolDispatcher(config.tools)
+    question_id = example.question_id
+    agent_turns = 0
+
+    messages: list[dict] = state["messages"] + [
+        {
+            "role": "system",
+            "content": format_system_prompt(enable_tools=bool(config.tools.get_tools())),
+        },
+        {
+            "role": "user",
+            "content": format_user_prompt(
+                dialect="SQLite",
+                schema=(
+                    get_basic_schema_info(config.db_env.get_db_info(example.db_id))
+                    if config.schema_detail == "basic"
+                    else get_detailed_schema_info(config.db_env.get_db_info(example.db_id))
+                ),
+                question=example.question,
+                evidence=example.evidence,
+            ),
+        },
+    ]
+
+    while agent_turns < config.max_turns:
+        prompt_str = tokenizer.apply_chat_template(
+            messages,  # pyright: ignore[reportArgumentType]
+            tools=[tool.schema for tool in config.tools.get_simple_tools()],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+        request_id = f"{question_id}_t{agent_turns}_{uuid.uuid4().hex[:4]}"
+        results_generator = engine.generate(prompt_str, sampling_params, request_id)
+
+        final_output = None
+        async for request_output in results_generator:
+            final_output = request_output
+
+        assert final_output is not None, "Error: No output generated by the model."
+        agent_turns += 1
+
+        completion_text = final_output.outputs[0].text
+
+        extracted_tools = tool_parser.extract_tool_calls(
+            completion_text,
+            # request info not used
+            None,  # pyright: ignore[reportArgumentType]
+        )
+
+        parsed_tool_dicts = (
+            [
+                {"id": t.id, "name": t.function.name, "arguments": t.function.arguments}
+                for t in extracted_tools.tool_calls
+            ]
+            if extracted_tools and extracted_tools.tool_calls
+            else None
+        )
+
+        messages.append({"role": "assistant", "content": completion_text, "called_tools": parsed_tool_dicts})
+
+        if not extracted_tools:
+            break
+
+        tasks = [tool_dispatcher.dispatch_async(call, state) for call in extracted_tools.tool_calls]
+        tool_results = await asyncio.gather(*tasks)
+
+        for original_call, result_str in zip(extracted_tools.tool_calls, tool_results):
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": original_call.id,
+                    "name": original_call.function.name,
+                    "content": result_str,
+                }
+            )
+    else:
+        messages.append({"role": "assistant", "content": "Error: Max turns reached"})
+
+    return {
+        "question_id": question_id,
+        "agent_turns": agent_turns,
+        "messages": messages,
+    }
+
+
+_TEST_LOCAL_CPU_ARGS = AsyncEngineArgs(
+    gpu_memory_utilization=0.15,
+    max_model_len=4096,
+    trust_remote_code=True,
+    kv_cache_dtype="fp8",
+    tensor_parallel_size=1,
+)
+
+A100_CUDA_ARGS = AsyncEngineArgs(
+    model="qwen/Qwen3.5-9B",
+    trust_remote_code=True,
+    max_model_len=8192,
+    tensor_parallel_size=1,
+    gpu_memory_utilization=0.95,
+    kv_cache_dtype="fp8",
+    max_num_seqs=256,
+    max_num_batched_tokens=32768,
+    enable_chunked_prefill=True,
+    enable_prefix_caching=True,
+)

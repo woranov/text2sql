@@ -1,4 +1,8 @@
-from collections.abc import Callable
+from __future__ import annotations
+
+import asyncio
+import inspect
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -16,13 +20,11 @@ if TYPE_CHECKING:
         state: CustomState
         tool_call_id: str | None
 else:
-    from langchain.tools import ToolRuntime as ToolRuntimeLc
-
-    ToolRuntime = ToolRuntimeLc
+    from langchain.tools import ToolRuntime
 
 
 @tool
-def search(keywords: str, table: str | None = None, *, runtime: ToolRuntime) -> str:
+async def search(keywords: str, table: str | None = None, *, runtime: ToolRuntime) -> str:
     """
     Searches for columns containing relevant business logic based on the space-separated keywords. Results can be
     optionally constrained to a specific table by providing the table name.
@@ -41,7 +43,7 @@ def search(keywords: str, table: str | None = None, *, runtime: ToolRuntime) -> 
     db_id = runtime.state["example"].db_id
     db_info = db_env.get_db_info(db_id)
 
-    results = search_env.search(query=keywords, target_db_id=db_id, target_table_name=table)
+    results = await search_env.search_async(query=keywords, target_db_id=db_id, target_table_name=table)
     if not results:
         return "No relevant schema elements found."
 
@@ -53,9 +55,7 @@ def search(keywords: str, table: str | None = None, *, runtime: ToolRuntime) -> 
         tbl = res["table_name"]
         col = res["column_name"]
         col_info = db_info.tables[tbl].columns[col]
-        out.append(
-            f"{tbl}.{col} ({col_info.dtype}): {col_info.description} (sample values: {col_info.sample_values!r})"
-        )
+        out.append("- " + get_detailed_column_info(col_info))
 
     return "\n".join(out)
 
@@ -73,7 +73,13 @@ def get_column_info(columns: list[str], *, runtime: ToolRuntime):
 
     out = []
 
-    for tbl, col in (x.split(".") for x in columns):
+    for col in columns:
+        try:
+            tbl, col = col.split(".")
+        except ValueError:
+            out.append(f"- Warning: Invalid column format '{col}'. Expected format is '{{table}}.{{column}}'.")
+            continue
+
         tbl = tbl.strip('"`')
         col = col.strip('"`')
         try:
@@ -82,13 +88,13 @@ def get_column_info(columns: list[str], *, runtime: ToolRuntime):
             col_fqn = quote_identifier(f"{tbl}.{col}")
             out.append(f"- Warning: Column {col_fqn} not found in database schema.")
         else:
-            out.append(get_detailed_column_info(col_info))
+            out.append("- " + get_detailed_column_info(col_info))
 
     return "\n".join(out)
 
 
 @tool
-def run_sql(sql: str, *, runtime: ToolRuntime):
+async def run_sql(sql: str, *, runtime: ToolRuntime):
     """
     Executes SQL on the database.
     """
@@ -99,7 +105,7 @@ def run_sql(sql: str, *, runtime: ToolRuntime):
         if db_env is None:
             raise ValueError("Database environment not found in runtime state.")
 
-        res = db_env.execute_query(db_id=db_id, query=sql)
+        res = await db_env.execute_query_async(db_id=db_id, query=sql)
         total_rows = len(res)
         res_trunc = res[:10]
 
@@ -111,21 +117,42 @@ def run_sql(sql: str, *, runtime: ToolRuntime):
 
 @dataclass
 class SimpleTool:
-    fn: Callable[..., str]
+    name: str
+    fn: Callable[..., Any | Awaitable[Any]]
     schema: dict
 
     @classmethod
     def from_langchain_tool(cls, tool: StructuredTool) -> SimpleTool:
-        assert tool.func is not None
-        return cls(fn=tool.func, schema=convert_to_openai_tool(tool))
+        fn = tool.coroutine if tool.coroutine is not None else tool.func
+        assert fn is not None
+        return cls(name=tool.name, fn=fn, schema=convert_to_openai_tool(tool))
 
-    def __call__(self, args: dict[str, Any], runtime: ToolRuntime) -> str:
-        return self.fn(**args, runtime=runtime)
+    def to_vllm(self):
+        from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
+
+        return ChatCompletionToolsParam.model_validate(self.schema)
+
+    def run(self, runtime: ToolRuntime, **kwargs: dict[str, Any]) -> str:
+        if inspect.iscoroutinefunction(self.fn):
+            return cast(str, asyncio.run(self.fn(**kwargs, runtime=runtime)))
+
+        return cast(str, self.fn(**kwargs, runtime=runtime))
+
+    async def run_async(self, runtime: ToolRuntime, **kwargs: dict[str, Any]) -> str:
+        result = self.fn(**kwargs, runtime=runtime)
+
+        if inspect.isawaitable(result):
+            return await result
+
+        return cast(str, result)
 
 
 class Toolkit(BaseToolkit):
+    def __init__(self, tools: list[BaseTool] | None = None):
+        self._tools = tools or [search, get_column_info, run_sql]
+
     def get_tools(self) -> list[BaseTool]:
-        return [search, get_column_info, run_sql]
+        return self._tools
 
     def get_simple_tools(self) -> list[SimpleTool]:
         return [SimpleTool.from_langchain_tool(cast(StructuredTool, tool)) for tool in self.get_tools()]

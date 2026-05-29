@@ -1,6 +1,10 @@
+from __future__ import annotations
+
+import asyncio
 import queue
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -56,7 +60,7 @@ class CrossDbPool:
         self._pools: dict[str, DbPool] = {}
         self._lock = threading.Lock()
 
-    def _get_db_pool(self, db_path, max_connections=8):
+    def _get_db_pool(self, db_path, max_connections=16):
         with self._lock:
             if db_path not in self._pools:
                 self._pools[db_path] = DbPool(
@@ -92,12 +96,13 @@ class CrossDbPool:
 
 
 class DbEnvironment:
-    def __init__(self, *dataset_db_infos: DatabaseInfos):
+    def __init__(self, *dataset_db_infos: DatabaseInfos, max_workers: int = 32):
         self.cross_db_pool = CrossDbPool()
         self.db_infos = {
             db_id: db_info for db_infos in dataset_db_infos for db_id, db_info in db_infos.databases.items()
         }
         self.db_id_to_collection = {db_id: db_infos for db_infos in dataset_db_infos for db_id in db_infos.databases}
+        self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="DbEnvWorker")
 
     def get_db_info(self, db_id: str) -> DbInfo:
         return self.db_infos[db_id]
@@ -110,8 +115,13 @@ class DbEnvironment:
             cursor = conn.cursor()
             return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
 
+    async def execute_query_async(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.executor, self.execute_query, db_id, query, timeout_sec)
+
     def close(self):
         self.cross_db_pool.close()
+        self.executor.shutdown(wait=False)
 
     def __enter__(self):
         return self
@@ -124,14 +134,31 @@ class DbEnvironment:
 
 
 class SemanticSearchEnvironment:
-    def __init__(self):
+    def __init__(self, max_workers: int = 32):
         from sqlslm.retrieval import client, retrieve_schema_elements
 
         self.client = client
         self.retriev_fn = retrieve_schema_elements
+
+        self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="SearchEnvWorker")
 
     def search(self, query: str, target_db_id: str, target_table_name: str | None = None) -> list[ColumnPayload]:
         points = self.retriev_fn(
             client=self.client, query=query, target_db_id=target_db_id, target_table_name=target_table_name
         )
         return [cast("ColumnPayload", point.payload) for point in points]
+
+    async def search_async(
+        self, query: str, target_db_id: str, target_table_name: str | None = None
+    ) -> list[ColumnPayload]:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.executor, self.search, query, target_db_id, target_table_name)
+
+    def close(self):
+        self.executor.shutdown(wait=False)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
