@@ -1979,11 +1979,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/d6/10/c437bd2ac41ef30d3019063e6ce537dc111e9214473b337ee88f7fa6359a/qdrant_client-1.18.0-py3-none-any.whl", hash = "sha256:093aa8cf8a420ee3ad2a68b007e1378d7992b2600e0b53c193fc172674f659cd", size = 398126, upload-time = "2026-05-11T14:12:36.998Z" },
 ]
 
-[package.optional-dependencies]
-fastembed = [
-    { name = "fastembed" },
-]
-
 [[package]]
 name = "regex"
 version = "2026.4.4"
@@ -2217,7 +2212,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
-    { name = "qdrant-client", extra = ["fastembed"] },
+    { name = "qdrant-client" },
     { name = "sqlglot" },
     { name = "tiktoken" },
     { name = "tqdm" },
@@ -2230,6 +2225,7 @@ dev = [
     { name = "ruff" },
 ]
 local = [
+    { name = "fastembed" },
     { name = "transformers" },
 ]
 
@@ -2252,7 +2248,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.14.1" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "qdrant-client", extras = ["fastembed"], specifier = ">=1.18.0" },
+    { name = "qdrant-client", specifier = ">=1.18.0" },
     { name = "sqlglot", specifier = ">=30.4.3" },
     { name = "tiktoken", specifier = ">=0.12.0" },
     { name = "tqdm", specifier = ">=4.67.3" },
@@ -2264,7 +2260,10 @@ dev = [
     { name = "pre-commit", specifier = ">=4.6.0" },
     { name = "ruff", specifier = ">=0.15.11" },
 ]
-local = [{ name = "transformers" }]
+local = [
+    { name = "fastembed" },
+    { name = "transformers" },
+]
 
 [[package]]
 name = "stack-data"
