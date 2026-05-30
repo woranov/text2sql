@@ -10,7 +10,6 @@ dependencies = [
     "langchain>=1.3.1",
     "langchain-openai>=1.2.1",
     "langchain-openrouter>=0.2.3",
-    "numpy>=2.4.4",
     "openai>=2.33.0",
     "openrouter>=0.9.1",
     "orjson>=3.11.9",
@@ -25,7 +24,6 @@ dependencies = [
     "sqlglot>=30.4.3",
     "tiktoken>=0.12.0",
     "tqdm>=4.67.3",
-    "transformers>=5.9.0",
     "typing-extensions>=4.15.0",
 ]
 
@@ -34,12 +32,15 @@ dev = [
     "pre-commit>=4.6.0",
     "ruff>=0.15.11",
 ]
+local = [
+    "transformers",
+]
 
 [project.scripts]
 process-bird-train = "sqlslm.preprocess_bird:main"
 
 [tool.ruff]
-target-version = "py314"
+target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]

@@ -54,12 +54,10 @@ if [ -n "${PRELOAD_MODEL}" ]; then
     hf download "$PRELOAD_MODEL"
 fi
 if [ -n "${EMBEDDING_DENSE_MODEL}" ]; then
-    echo "Pre-downloading dense embedding model: $EMBEDDING_DENSE_MODEL" || echo "WARNING: hf download failed"
-    hf download "$EMBEDDING_DENSE_MODEL"
+	python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='$EMBEDDING_DENSE_MODEL').embed(['preload test'])" || echo "WARNING: fastembed preload failed"
 fi
 if [ -n "${EMBEDDING_SPARSE_MODEL}" ]; then
-    echo "Pre-downloading sparse embedding model: $EMBEDDING_SPARSE_MODEL" || echo "WARNING: hf download failed"
-    hf download "$EMBEDDING_SPARSE_MODEL"
+	python -c "from fastembed import SparseTextEmbedding; SparseTextEmbedding(model_name='$EMBEDDING_SPARSE_MODEL').embed(['preload test'])" || echo "WARNING: fastembed sparse preload failed"
 fi
 
 # If a command was provided, execute it first (e.g. for local overrides)

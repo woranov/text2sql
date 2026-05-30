@@ -13,6 +13,7 @@ BIRD_DEV_NEW_DIR = BIRD_DIR / "bird_dev_20251106_annotations"
 BIRD_DEV_MINI_DIR = BIRD_DIR / "bird_dev_mini_annotations"
 BIRD_DEV_ARCWISE_DIR = BIRD_DIR / "bird_dev_arcwise_annotations"
 
+BIRD_META_OUTPUT_DIR = config.DATA_ROOT / "data"
 BIRD_OUTPUTS_DIR = config.DATA_ROOT / "data/processed"
 
 
@@ -24,7 +25,7 @@ class BirdDatabases(NamedTuple):
 
     @property
     def meta_output_path(self) -> Path:
-        return BIRD_OUTPUTS_DIR / f"{self.name}-db-meta.json"
+        return BIRD_META_OUTPUT_DIR / f"{self.name}-db-meta.json"
 
 
 class BirdDataset(NamedTuple):
