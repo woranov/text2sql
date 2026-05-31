@@ -2,7 +2,7 @@ import asyncio
 import threading
 import traceback
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
 from typing import Any
@@ -166,10 +166,16 @@ QWEN3_5_NON_THINKING_REASONING_PARAMS = SamplingParams(
 )
 
 
+CHAT_TEMPLATE_KWARGS_NO_THINKING = {
+    "enable_thinking": False,
+}
+
+
 @dataclass(kw_only=True)
 class VLLMConfig:
     engine_args: AsyncEngineArgs
     sampling_params: SamplingParams = QWEN3_5_NON_THINKING_REASONING_PARAMS
+    chat_template_kwargs: dict[str, Any] = field(default_factory=lambda: CHAT_TEMPLATE_KWARGS_NO_THINKING)
     max_concurrent_entries: int
     chunk_size: int
     output_dir: Path
@@ -211,6 +217,7 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
                     engine=engine,
                     sampling_params=sampling_params,
                     tokenizer=tokenizer,
+                    chat_template_kwargs=vllm_config.chat_template_kwargs,
                 )
             except Exception as e:
                 # Catch catastrophic errors outside the vllm loop
@@ -251,12 +258,19 @@ async def process_entry(
     engine: AsyncLLMEngine,
     sampling_params: SamplingParams,
     tokenizer: TokenizerLike,
+    chat_template_kwargs: dict[str, Any],
     example: models.ExampleEntry,
 ):
     state = config.create_state(example)
     tool_parser = Qwen3CoderToolParser(
         tokenizer=tokenizer, tools=[tool.to_vllm() for tool in config.tools.get_simple_tools()]
     )
+    chat_template_kwargs = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+        "enable_thinking": False,
+        **chat_template_kwargs,
+    }
     tool_dispatcher = ToolDispatcher(config.tools)
     question_id = example.question_id
     agent_turns = 0
@@ -286,8 +300,7 @@ async def process_entry(
         prompt_str = tokenizer.apply_chat_template(
             messages,  # pyright: ignore[reportArgumentType]
             tools=[tool.schema for tool in config.tools.get_simple_tools()],
-            tokenize=False,
-            add_generation_prompt=True,
+            **chat_template_kwargs,
         )
 
         request_id = f"{question_id}_t{agent_turns}_{uuid.uuid4().hex[:4]}"
