@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from typing import TypedDict
@@ -9,6 +10,8 @@ from sqlslm.bird import db_metadata
 from sqlslm.bird.datasets import BIRD_DB_TRAIN
 from sqlslm.config import config
 from sqlslm.models import DatabaseInfos
+
+logger = logging.getLogger(__name__)
 
 CUDA_AVAILABLE = False
 try:
@@ -99,7 +102,7 @@ def ingest_all(db_infos: DatabaseInfos):
 
     existing_ids = get_all_collection_ids(client, COLLECTION_NAME)
 
-    print("Ingesting documents...")
+    logger.info("Ingesting documents...")
     for db_info in db_infos.databases.values():
         db_id = db_info.db_id
 
@@ -140,7 +143,7 @@ def ingest_all(db_infos: DatabaseInfos):
         batch_size=BATCH_SIZE,
         parallel=PARALLEL,
     )
-    print(f"Ingestion complete (new: {new}, skipped: {skipped})")
+    logger.info("Ingestion complete (new: %d, skipped: %d)", new, skipped)
 
 
 def retrieve_schema_elements(

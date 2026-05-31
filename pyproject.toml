@@ -41,6 +41,18 @@ local = [
 [project.scripts]
 process-bird-train = "sqlslm.preprocess_bird:main"
 
+[tool.basedpyright]
+typeCheckingMode = "recommended"
+reportUnknownMemberType = false
+reportUnknownParameterType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+reportExplicitAny = false
+reportAny = false
+reportMissingTypeStubs = false
+reportUnannotatedClassAttribute = false
+reportUnusedCallResult = false
+
 [tool.ruff]
 target-version = "py312"
 line-length = 120

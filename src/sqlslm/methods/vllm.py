@@ -102,7 +102,7 @@ class ToolDispatcher:
             return str(f"Error: Failed to execute tool {tool_call.function.name} with error: {e}")
 
 
-def parquet_writer_worker(write_queue: Queue, output_dir: Path, schema: pa.Schema):
+def parquet_writer_worker(write_queue: Queue[list[dict[str, Any]] | None], output_dir: Path, schema: pa.Schema):
     output_dir.mkdir(parents=True, exist_ok=True)
     chunk_idx = 0
 
@@ -212,7 +212,7 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
     current_chunk = []
     pbar = tqdm(total=len(dataset), desc="Agent Trajectories", unit="req")
 
-    async def bounded_process(entry):
+    async def bounded_process(entry: models.ExampleEntry):
         async with semaphore:
             try:
                 result = await process_entry(
