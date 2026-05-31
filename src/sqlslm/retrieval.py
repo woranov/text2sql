@@ -6,7 +6,7 @@ from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
 
 from sqlslm.bird import db_metadata
-from sqlslm.bird.datasets import BIRD_TRAIN_REVISQL
+from sqlslm.bird.datasets import BIRD_DB_TRAIN
 from sqlslm.config import config
 from sqlslm.models import DatabaseInfos
 
@@ -193,4 +193,4 @@ def retrieve_schema_elements(
     return results.points
 
 
-ingest_all(db_metadata.load_or_create_db_metadata(BIRD_TRAIN_REVISQL))
+ingest_all(db_metadata.load_or_create_db_metadata(BIRD_DB_TRAIN))

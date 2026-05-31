@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from sqlslm.bird.datasets import database_map
 from sqlslm.db_utils import connect_readonly, execute_with_timeout
 from sqlslm.models import DatabaseInfos, DbInfo
 
@@ -109,8 +110,9 @@ class DbEnvironment:
 
     def execute_query(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
         db_info = self.get_db_info(db_id)
-        db_source = self.db_id_to_collection[db_id].get_dataset()
-        db_path = str(db_info.get_path(base_path=db_source.databases.databases_path))
+        db_source = self.db_id_to_collection[db_id].name
+        db = database_map[db_source]
+        db_path = str(db_info.get_path(base_path=db.databases_path))
 
         conn = self.cross_db_pool.acquire(db_path)
         try:

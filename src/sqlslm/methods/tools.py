@@ -55,7 +55,9 @@ async def search(keywords: str, table: str | None = None, *, runtime: ToolRuntim
         tbl = res["table_name"]
         col = res["column_name"]
         col_info = db_info.tables[tbl].columns[col]
-        out.append("- " + get_detailed_column_info(col_info))
+        col_detail_info = get_detailed_column_info(col_info).lstrip("- ")
+        col_detail_info = quote_identifier(tbl) + "." + col_detail_info
+        out.append(f"- {col_detail_info}")
 
     return "\n".join(out)
 
@@ -88,7 +90,9 @@ def get_column_info(columns: list[str], *, runtime: ToolRuntime):
             col_fqn = quote_identifier(f"{tbl}.{col}")
             out.append(f"- Warning: Column {col_fqn} not found in database schema.")
         else:
-            out.append("- " + get_detailed_column_info(col_info))
+            detail_info = get_detailed_column_info(col_info).lstrip("- ")
+            detail_info = quote_identifier(tbl) + "." + detail_info
+            out.append(f"- {detail_info}")
 
     return "\n".join(out)
 

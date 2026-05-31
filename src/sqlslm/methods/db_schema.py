@@ -88,7 +88,7 @@ def get_basic_schema_info(db_info: DbInfo):
 if __name__ == "__main__":
     from sqlslm.bird.db_metadata import load_or_create_db_metadata
 
-    db_meta = load_or_create_db_metadata(datasets.BIRD_TRAIN_REVISQL)
+    db_meta = load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
     print(get_detailed_schema_info(db_meta.databases["works_cycles"]))
 
     print("\n\n" + "=" * 80 + "\n\n")

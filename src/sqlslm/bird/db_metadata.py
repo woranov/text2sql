@@ -8,7 +8,7 @@ from tqdm.auto import tqdm
 from sqlslm.db_utils import connect_readonly
 from sqlslm.models import ColumnInfo, DatabaseInfos, DbDescriptions, DbInfo, Relationship, TableInfo
 
-from .datasets import BirdDataset, add_parser_dataset_arguments
+from .datasets import BirdDatabases, add_parser_database_arguments
 from .db_descriptions import parse_descriptions
 
 _ONE_TIME_ANALYSIS_COMPLETE_TAG_NAME = ".ANALYSIS_DID_RUN"
@@ -163,21 +163,21 @@ def _create_db_info(db_path: Path, descriptions: DbDescriptions, visibility: dic
         return DbInfo(db_id=db_id, tables=table_infos)
 
 
-def _load_or_create_db_metadata(path: Path, dataset: BirdDataset, db_descriptions: DbDescriptions):
-    ensure_table_analysis_ran(dataset.databases.databases_path)
+def _load_or_create_db_metadata(path: Path, databases: BirdDatabases, db_descriptions: DbDescriptions):
+    ensure_table_analysis_ran(databases.databases_path)
 
     if path.exists():
         return DatabaseInfos.model_validate_json(path.read_text())
 
-    visibility = get_visible(dataset.databases.databases_path)
+    visibility = get_visible(databases.databases_path)
 
     self = DatabaseInfos(
-        dataset_name=dataset.name,
+        name=databases.name,
         databases={
             db_path.stem: _create_db_info(
                 db_path=db_path, descriptions=db_descriptions, visibility=visibility[db_path.stem]
             )
-            for db_path in tqdm(list(dataset.databases.databases_path.glob("**/*.sqlite")))
+            for db_path in tqdm(list(databases.databases_path.glob("**/*.sqlite")))
         },
     )
     path.write_text(self.model_dump_json(indent=2))
@@ -186,12 +186,12 @@ def _load_or_create_db_metadata(path: Path, dataset: BirdDataset, db_description
     return self
 
 
-def load_or_create_db_metadata(dataset: BirdDataset, path: Path | None = None) -> DatabaseInfos:
+def load_or_create_db_metadata(databases: BirdDatabases, path: Path | None = None) -> DatabaseInfos:
     if path is None:
-        path = dataset.databases.meta_output_path
+        path = databases.meta_output_path
 
-    db_descriptions = parse_descriptions(dataset.databases)
-    return _load_or_create_db_metadata(path, dataset=dataset, db_descriptions=db_descriptions)
+    db_descriptions = parse_descriptions(databases)
+    return _load_or_create_db_metadata(path, databases=databases, db_descriptions=db_descriptions)
 
 
 if __name__ == "__main__":
@@ -212,18 +212,18 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", "-f", action="store_true")
-    add_parser_dataset_arguments(parser)
+    add_parser_database_arguments(parser)
 
     args = parser.parse_args()
 
-    dataset: BirdDataset = args.dataset
-    out_path = dataset.databases.meta_output_path
+    databases: BirdDatabases = args.database
+    out_path = databases.meta_output_path
 
     if out_path.exists() and not args.force:
         logger.info("Metadata file already exists: %s", out_path)
         exit(1)
 
     with safe_write(out_path) as tmp_path:
-        load_or_create_db_metadata(dataset, path=tmp_path)
+        load_or_create_db_metadata(databases, path=tmp_path)
 
     logger.info("Saved database info to %s", out_path)

@@ -75,16 +75,13 @@ class DbDescriptions:
 
 
 class DatabaseInfos(BaseModel):
-    dataset_name: str
+    name: str
     databases: dict[str, DbInfo]
-
-    def get_dataset(self) -> datasets.BirdDataset:
-        return datasets.dataset_map[self.dataset_name]
 
     @property
     def base_path(self) -> Path:
-        resolved_dataset = datasets.dataset_map[self.dataset_name]
-        return resolved_dataset.databases.databases_path
+        resolved_database = datasets.database_map[self.name]
+        return resolved_database.databases_path
 
     @classmethod
     def load(cls: type[Self], path: Path) -> Self:
