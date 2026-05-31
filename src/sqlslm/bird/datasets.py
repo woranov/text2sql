@@ -37,6 +37,10 @@ class BirdDataset(NamedTuple):
     def outputs_dir(self) -> Path:
         return BIRD_OUTPUTS_DIR / self.name
 
+    @property
+    def ground_truths_path(self) -> Path:
+        return BIRD_DIR / f"{self.name}-ground-truth-results.json"
+
 
 BIRD_DB_TRAIN = BirdDatabases(
     name="bird-train",
