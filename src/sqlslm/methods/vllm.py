@@ -42,13 +42,13 @@ dataset_schema = pa.schema(
                         pa.field("content", pa.string()),
                         pa.field("tool_call_id", pa.string(), nullable=True),
                         pa.field(
-                            "called_tools",
+                            "tool_calls",
                             pa.list_(
                                 pa.struct(
                                     [
                                         pa.field("id", pa.string()),
                                         pa.field("name", pa.string()),
-                                        pa.field("arguments", pa.string()),
+                                        pa.field("arguments", pa.json_()),
                                     ]
                                 )
                             ),
@@ -73,10 +73,7 @@ class ToolDispatcher:
         if tool is None:
             raise ValueError(f"Error: {tool_call.function.name} is not a valid tool.")
 
-        try:
-            kwargs = orjson.loads(tool_call.function.arguments)
-        except orjson.JSONDecodeError:
-            raise ValueError(f"Error: Failed to parse arguments for tool {tool_call.function.name}.")
+        kwargs = orjson.loads(tool_call.function.arguments)
 
         return tool, kwargs
 
@@ -84,7 +81,7 @@ class ToolDispatcher:
         try:
             tool, kwargs = self._dispatch_prepare(tool_call)
         except ValueError as e:
-            return str(e)
+            return str(f"Error: {e}")
 
         tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
         try:
@@ -116,10 +113,16 @@ def parquet_writer_worker(write_queue: Queue, output_dir: Path, schema: pa.Schem
             break
 
         if batch_results:
+            for row in batch_results:
+                for msg in row.get("messages", []):
+                    if msg.get("tool_calls"):
+                        for tool in msg["tool_calls"]:
+                            tool["arguments"] = orjson.dumps(tool["arguments"]).decode("utf-8")
+
             table = pa.Table.from_pylist(batch_results, schema=schema)
             file_path = output_dir / f"chunk_{chunk_idx:04d}.parquet"
             pq.write_table(table, file_path)
-            print(f"Saved {len(batch_results)} training instances to {file_path}")
+            logger.info(f"Saved {len(batch_results)} training instances to {file_path}")
             chunk_idx += 1
 
         write_queue.task_done()
@@ -340,6 +343,7 @@ async def process_entry(
             completion_text,
             None,  # pyright: ignore[reportArgumentType]
         )
+        completion_content = extracted_tools.content or ""
 
         has_valid_tools = (
             extracted_tools is not None
@@ -349,14 +353,14 @@ async def process_entry(
 
         parsed_tool_dicts = (
             [
-                {"id": t.id, "name": t.function.name, "arguments": t.function.arguments}
+                {"id": t.id, "name": t.function.name, "arguments": orjson.loads(t.function.arguments)}
                 for t in extracted_tools.tool_calls
             ]
             if has_valid_tools
-            else None
+            else []
         )
 
-        messages.append({"role": "assistant", "content": completion_text, "called_tools": parsed_tool_dicts})
+        messages.append({"role": "assistant", "content": completion_content, "tool_calls": parsed_tool_dicts})
 
         if not has_valid_tools:
             break
