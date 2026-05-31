@@ -261,7 +261,12 @@ async def process_entry(
     chat_template_kwargs: dict[str, Any],
     example: models.ExampleEntry,
 ):
-    state = config.create_state(example)
+    state = CustomState(
+        db_env=config.db_env,
+        search_env=config.search_env,
+        example=example,
+        messages=[],
+    )
     tool_parser = Qwen3CoderToolParser(
         tokenizer=tokenizer, tools=[tool.to_vllm() for tool in config.tools.get_simple_tools()]
     )
