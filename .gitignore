@@ -23,6 +23,8 @@ datasets/bird-bench/bird_dev_arcwise_annotations/
 data/processed/*.json
 datasets/*.jsonl
 datasets/*.json
+!datasets/bird-dev-db-meta.json
+!datasets/bird-train-db-meta.json
 
 scratch/
 backup/

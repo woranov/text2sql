@@ -36,8 +36,12 @@ else
             cd "$TARGET_DIR" && git pull && cd - >/dev/null || echo "WARNING: git pull failed"
         fi
 
-        echo "Installing project from GitHub in editable mode..."
-        pip install --no-cache-dir -e "$TARGET_DIR" || echo "WARNING: pip install project failed"
+        if [ -d "$TARGET_DIR" ]; then
+            echo "Copying dataset files from project repo to data root..."
+            cp "$TARGET_DIR/datasets/*.json" "${DATA_ROOT:-/workspace}/datasets/" || echo "WARNING: copying dataset files failed"
+            echo "Installing project from GitHub in editable mode..."
+            pip install --no-cache-dir -e "$TARGET_DIR" || echo "WARNING: pip install project failed"
+        fi
     else
         echo "Warning: No /project mounted and no GITHUB_ACCESS_TOKEN or PROJECT_GITHUB_REPO provided. Skipping installation."
     fi
