@@ -1,6 +1,6 @@
 import asyncio
+import logging
 import threading
-import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,16 +20,19 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
 
 from sqlslm import models
+from sqlslm.logging import redirect_logging_to_tqdm_async
 from sqlslm.methods.config import Config, Runtime
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.prompts import format_system_prompt, format_user_prompt
 from sqlslm.methods.state import CustomState
 from sqlslm.methods.tools import SimpleTool, Toolkit
 
+logger = logging.getLogger(__name__)
+
 dataset_schema = pa.schema(
     [
         pa.field("question_id", pa.string()),
-        pa.field("total_turns", pa.int32()),
+        pa.field("total_agent_turns", pa.int32()),
         pa.field(
             "messages",
             pa.list_(
@@ -55,7 +58,6 @@ dataset_schema = pa.schema(
                 )
             ),
         ),
-        # Add an error field so you know which ones failed due to context length
         pa.field("error", pa.string(), nullable=True),
     ]
 )
@@ -181,6 +183,7 @@ class VLLMConfig:
     output_dir: Path
 
 
+@redirect_logging_to_tqdm_async
 async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
     dataset = config.data
     if isinstance(dataset, str):
@@ -204,8 +207,6 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
     chunk_size = vllm_config.chunk_size
 
     current_chunk = []
-
-    # Set up our progress bar
     pbar = tqdm(total=len(dataset), desc="Agent Trajectories", unit="req")
 
     async def bounded_process(entry):
@@ -219,38 +220,48 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
                     tokenizer=tokenizer,
                     chat_template_kwargs=vllm_config.chat_template_kwargs,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                # Catch catastrophic errors outside the vllm loop
-                result = {
-                    "question_id": entry.question_id,
-                    "total_turns": 0,
-                    "messages": [],
-                    "error": f"Catastrophic failure: {e}\n{traceback.format_exc()}",
-                }
+                logger.error(f"Catastrophic failure on entry {getattr(entry, 'question_id', 'unknown')}", exc_info=True)
+                raise RuntimeError(f"Processing failed for entry {getattr(entry, 'question_id', 'unknown')}") from e
 
-            # Append safely
             current_chunk.append(result)
             pbar.update(1)
 
             if len(current_chunk) >= chunk_size:
-                # Flush to the writer thread using put_nowait to prevent event loop blocking
                 chunk_to_flush = list(current_chunk)
                 current_chunk.clear()
                 save_queue.put_nowait(chunk_to_flush)
 
-    tasks = [bounded_process(entry) for entry in dataset]
-    await asyncio.gather(*tasks)
+    tasks = [asyncio.create_task(bounded_process(entry)) for entry in dataset]
 
-    # Flush final remaining items
-    if current_chunk:
-        save_queue.put_nowait(list(current_chunk))
+    try:
+        await asyncio.gather(*tasks)
 
-    # Send poison pill and close
-    save_queue.put_nowait(None)
+    except Exception as main_e:
+        logger.error(f"Aborting batch inference due to failure: {main_e}")
 
-    pbar.close()
-    await asyncio.to_thread(save_queue.join)
-    writer_thread.join()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+        await asyncio.gather(*tasks, return_exceptions=True)
+        logger.info("All pending tasks cancelled.")
+
+    finally:
+        logger.info("Commencing graceful shutdown of writer thread...")
+
+        if current_chunk:
+            save_queue.put_nowait(list(current_chunk))
+
+        save_queue.put_nowait(None)
+        pbar.close()
+
+        await asyncio.to_thread(save_queue.join)
+        writer_thread.join()
+
+        logger.info("Writer thread closed safely.")
 
 
 async def process_entry(
@@ -310,7 +321,6 @@ async def process_entry(
 
         request_id = f"{question_id}_t{agent_turns}_{uuid.uuid4().hex[:4]}"
 
-        # --- ROBUSTNESS UPGRADE: Catch Context Limits ---
         try:
             results_generator = engine.generate(prompt_str, sampling_params, request_id)
             final_output = None
@@ -321,7 +331,7 @@ async def process_entry(
         except Exception as e:
             error_msg = f"Generation failed on turn {agent_turns}: {str(e)}"
             messages.append({"role": "assistant", "content": f"System Error: {error_msg}"})
-            break  # Break out of the while loop, save what we have
+            break
 
         agent_turns += 1
         completion_text = final_output.outputs[0].text
@@ -368,7 +378,7 @@ async def process_entry(
 
     return {
         "question_id": question_id,
-        "total_turns": agent_turns,
+        "total_agent_turns": agent_turns,
         "messages": messages,
         "error": error_msg,
     }

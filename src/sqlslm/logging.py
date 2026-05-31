@@ -1,5 +1,6 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from tqdm.contrib.logging import logging_redirect_tqdm
 
@@ -24,5 +25,15 @@ def redirect_logging_to_tqdm[**P, R](fun: Callable[P, R]) -> Callable[P, R]:
     def inner(*args: P.args, **kwargs: P.kwargs) -> R:
         with logging_redirect_tqdm():
             return fun(*args, **kwargs)
+
+    return inner
+
+
+def redirect_logging_to_tqdm_async[**P, R](
+    fun: Callable[P, Coroutine[Any, Any, R]],
+) -> Callable[P, Coroutine[Any, Any, R]]:
+    async def inner(*args: P.args, **kwargs: P.kwargs) -> R:
+        with logging_redirect_tqdm():
+            return await fun(*args, **kwargs)
 
     return inner
