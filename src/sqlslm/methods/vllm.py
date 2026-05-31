@@ -313,18 +313,24 @@ async def process_entry(
             None,  # pyright: ignore[reportArgumentType]
         )
 
+        has_valid_tools = (
+            extracted_tools is not None
+            and hasattr(extracted_tools, "tool_calls")
+            and len(extracted_tools.tool_calls) > 0
+        )
+
         parsed_tool_dicts = (
             [
                 {"id": t.id, "name": t.function.name, "arguments": t.function.arguments}
                 for t in extracted_tools.tool_calls
             ]
-            if extracted_tools and extracted_tools.tool_calls
+            if has_valid_tools
             else None
         )
 
         messages.append({"role": "assistant", "content": completion_text, "called_tools": parsed_tool_dicts})
 
-        if not extracted_tools:
+        if not has_valid_tools:
             break
 
         tasks = [tool_dispatcher.dispatch_async(call, state) for call in extracted_tools.tool_calls]
