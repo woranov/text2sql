@@ -110,10 +110,15 @@ class DbEnvironment:
     def execute_query(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
         db_info = self.get_db_info(db_id)
         db_source = self.db_id_to_collection[db_id].get_dataset()
+        db_path = str(db_info.get_path(base_path=db_source.databases.databases_path))
 
-        with self.cross_db_pool.acquire(str(db_info.get_path(base_path=db_source.databases.databases_path))) as conn:
-            cursor = conn.cursor()
-            return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
+        conn = self.cross_db_pool.acquire(db_path)
+        try:
+            with conn:
+                cursor = conn.cursor()
+                return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
+        finally:
+            self.cross_db_pool.release(db_path, conn)
 
     async def execute_query_async(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
         loop = asyncio.get_running_loop()
