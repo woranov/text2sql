@@ -130,6 +130,10 @@ class ExampleEntry(BaseModel):
     revisions: list[PipelineRevision] = Field(default_factory=list)
     extra: dict[str, Any] | None = None
 
+    @classmethod
+    def load_all(cls: type[Self], path: Path) -> list[Self]:
+        return [cls.model_validate_json(line) for line in path.read_text().splitlines()]
+
 
 class SupportsInference(Protocol):
     @property
