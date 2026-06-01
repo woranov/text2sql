@@ -48,7 +48,7 @@ dataset_schema = pa.schema(
                                     [
                                         pa.field("id", pa.string()),
                                         pa.field("name", pa.string()),
-                                        pa.field("arguments", pa.json_()),
+                                        pa.field("arguments", pa.string()),
                                     ]
                                 )
                             ),
@@ -212,7 +212,7 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
     current_chunk = []
     pbar = tqdm(total=len(dataset), desc="Agent Trajectories", unit="req")
 
-    async def bounded_process(entry: models.ExampleEntry):
+    async def bounded_process(entry: models.SupportsInference):
         async with semaphore:
             try:
                 result = await process_entry(
@@ -273,7 +273,7 @@ async def process_entry(
     sampling_params: SamplingParams,
     tokenizer: TokenizerLike,
     chat_template_kwargs: dict[str, Any],
-    example: models.ExampleEntry,
+    example: models.SupportsInference,
 ):
     state = CustomState(
         db_env=config.db_env,
@@ -291,11 +291,11 @@ async def process_entry(
         **chat_template_kwargs,
     }
     tool_dispatcher = ToolDispatcher(config.tools)
-    question_id = example.question_id
+    question_id = str(example.question_id)
     agent_turns = 0
     error_msg = None
 
-    messages: list[dict] = state["messages"] + [
+    messages: list[dict[str, Any]] = state["messages"] + [
         {
             "role": "system",
             "content": format_system_prompt(enable_tools=bool(config.tools.get_tools())),
@@ -405,6 +405,7 @@ A100_CUDA_ARGS = AsyncEngineArgs(
     kv_cache_dtype="fp8",
     max_num_seqs=256,
     max_num_batched_tokens=32768,
+    language_model_only=True,
     enable_chunked_prefill=True,
     enable_prefix_caching=True,
 )

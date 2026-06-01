@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Protocol, Self
 
 import sqlglot
 from pydantic import BaseModel, Field
@@ -129,3 +129,14 @@ class ExampleEntry(BaseModel):
 
     revisions: list[PipelineRevision] = Field(default_factory=list)
     extra: dict[str, Any] | None = None
+
+
+class SupportsInference(Protocol):
+    @property
+    def db_id(self) -> str: ...
+    @property
+    def question_id(self) -> str | int: ...
+    @property
+    def question(self) -> str: ...
+    @property
+    def evidence(self) -> str | None: ...

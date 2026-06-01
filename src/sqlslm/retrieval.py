@@ -3,6 +3,7 @@ import os
 import uuid
 from typing import TypedDict
 
+import onnxruntime
 from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
 
@@ -13,13 +14,7 @@ from sqlslm.models import DatabaseInfos
 
 logger = logging.getLogger(__name__)
 
-CUDA_AVAILABLE = False
-try:
-    import torch  # pyright: ignore[reportMissingImports]
-
-    CUDA_AVAILABLE = torch.cuda.is_available()
-except ImportError:
-    pass
+CUDA_AVAILABLE = "CUDAExecutionProvider" in onnxruntime.get_available_providers()
 
 if CUDA_AVAILABLE:
     BATCH_SIZE = 512
