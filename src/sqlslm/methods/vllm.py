@@ -27,7 +27,7 @@ from sqlslm.methods.config import Config, Runtime
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.prompts import format_system_prompt, format_user_prompt
 from sqlslm.methods.state import CustomState
-from sqlslm.methods.tools import SimpleTool, Toolkit
+from sqlslm.methods.tools import LLMInputError, SimpleTool, Toolkit
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ class ToolDispatcher:
     def _dispatch_prepare(self, tool_call: ToolCall) -> tuple[SimpleTool, dict[str, Any]]:
         tool = self._tools.get(tool_call.function.name)
         if tool is None:
-            raise ValueError(f"Error: {tool_call.function.name} is not a valid tool.")
+            raise LLMInputError(f"{tool_call.function.name} is not a valid tool.")
 
         kwargs = orjson.loads(tool_call.function.arguments)
 
@@ -82,24 +82,20 @@ class ToolDispatcher:
     def dispatch(self, tool_call: ToolCall, state: CustomState) -> str:
         try:
             tool, kwargs = self._dispatch_prepare(tool_call)
-        except ValueError as e:
-            return str(f"Error: {e}")
-
-        tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
-        try:
+            tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
             return tool.run(runtime=tool_runtime, **kwargs)
+        except LLMInputError as e:
+            return str(f"Error: {e}. Please fix your mistakes.")
         except Exception as e:
             return str(f"Error: Failed to execute tool {tool_call.function.name} with error: {e}")
 
     async def dispatch_async(self, tool_call: ToolCall, state: CustomState) -> str:
         try:
             tool, kwargs = self._dispatch_prepare(tool_call)
-        except ValueError as e:
-            return str(e)
-
-        tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
-        try:
+            tool_runtime = Runtime(state=state, tool_call_id=tool_call.id)
             return await tool.run_async(runtime=tool_runtime, **kwargs)
+        except LLMInputError as e:
+            return str(f"Error: {e}. Please fix your mistakes.")
         except Exception as e:
             return str(f"Error: Failed to execute tool {tool_call.function.name} with error: {e}")
 

@@ -23,6 +23,10 @@ else:
     from langchain.tools import ToolRuntime
 
 
+class LLMInputError(ValueError):
+    pass
+
+
 @tool
 async def search(keywords: str, table: str | None = None, *, runtime: ToolRuntime) -> str:
     """
@@ -32,13 +36,14 @@ async def search(keywords: str, table: str | None = None, *, runtime: ToolRuntim
     Generally, keywords should be related to one another. Prefer multiple different tools calls for different
     information needs rather than trying to get everything in one call with a long list of keywords.
     """
+
     db_env = runtime.state.get("db_env")
     if db_env is None:
-        raise ValueError("Database environment not found in runtime state.")
+        raise ValueError("Database environment not available.")
 
     search_env = runtime.state.get("search_env")
     if search_env is None:
-        raise ValueError("Search environment not found in runtime state.")
+        raise ValueError("Search environment not available.")
 
     db_id = runtime.state["example"].db_id
     db_info = db_env.get_db_info(db_id)
@@ -67,9 +72,13 @@ def get_column_info(columns: list[str], *, runtime: ToolRuntime):
     """
     Fetches column information from the database schema. Columns must be provided as a string "{table}.{column}".
     """
+
+    if not isinstance(columns, list):
+        raise LLMInputError("'columns' must be a list of strings in the format '{table}.{column}'.")
+
     db_env = runtime.state.get("db_env")
     if db_env is None:
-        raise ValueError("Database environment not found in runtime state.")
+        raise ValueError("Database environment not available.")
 
     db_info = db_env.get_db_info(runtime.state["example"].db_id)
 
@@ -107,14 +116,14 @@ async def run_sql(sql: str, *, runtime: ToolRuntime):
     try:
         db_env = runtime.state.get("db_env")
         if db_env is None:
-            raise ValueError("Database environment not found in runtime state.")
+            raise ValueError("Database environment not available.")
 
         res = await db_env.execute_query_async(db_id=db_id, query=sql)
         total_rows = len(res)
         res_trunc = res[:10]
 
     except Exception as e:
-        return f"Error occurred while executing SQL: {e}"
+        raise LLMInputError(f"Failed to excecute SQL: ({type(e)}) {e}")
 
     return "\n".join([f"Showing {len(res_trunc)} out of {total_rows} total rows", *map(repr, res_trunc)])
 
