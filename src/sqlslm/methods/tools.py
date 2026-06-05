@@ -163,7 +163,7 @@ class SimpleTool:
 class Toolkit(BaseToolkit):
     def __init__(self, tools: list[BaseTool] | None = None):
         super().__init__()
-        self._tools = tools or [search, get_column_info, run_sql]
+        self._tools = [search, get_column_info, run_sql] if tools is None else tools
 
     @override
     def get_tools(self) -> list[BaseTool]:
