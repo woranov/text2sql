@@ -113,19 +113,19 @@ BIRD_TRAIN_MERGED = BirdDataset(
 BIRD_TRAIN_POLISHED = BirdDataset(
     name="bird-train-polished",
     databases=BIRD_DB_TRAIN,
-    annotations_path=BIRD_REFINED_DIR / "bird-train-polished.jsonl",
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.jsonl",
 )
 
 BIRD_TRAIN_POLISHED_TRAIN_SPLIT = BirdDataset(
     name="bird-train-polished-train-split",
     databases=BIRD_DB_TRAIN,
-    annotations_path=BIRD_REFINED_DIR / "bird-train-polished.train.jsonl",
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.train.jsonl",
 )
 
 BIRD_TRAIN_POLISHED_DEV_SPLIT = BirdDataset(
     name="bird-train-polished-dev-split",
     databases=BIRD_DB_TRAIN,
-    annotations_path=BIRD_REFINED_DIR / "bird-train-polished.dev.jsonl",
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.dev.jsonl",
 )
 
 
