@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from sqlslm.bird import datasets
 from sqlslm.models import ColumnInfo, DbInfo, TableInfo
 
@@ -85,11 +87,46 @@ def get_basic_schema_info(db_info: DbInfo):
     return "## Tables\n" + "\n".join(get_basic_table_info(table_info) for table_info in db_info.tables.values())
 
 
-if __name__ == "__main__":
+def get_tokens_per_db(out_path: Path, model="Qwen/Qwen3.5-0.8B-Base"):
+    import json
+
+    from transformers import AutoTokenizer
+
     from sqlslm.bird.db_metadata import load_or_create_db_metadata
 
-    db_meta = load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
-    print(get_detailed_schema_info(db_meta.databases["works_cycles"]))
+    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
-    print("\n\n" + "=" * 80 + "\n\n")
-    print(get_basic_schema_info(db_meta.databases["works_cycles"]))
+    results = {}
+
+    for dataset in [datasets.BIRD_DB_TRAIN, datasets.BIRD_DB_DEV]:
+        counts = {}
+        db_meta = load_or_create_db_metadata(dataset)
+
+        for db in db_meta.databases.values():
+            basic_schema = get_basic_schema_info(db)
+            detailed_schema = get_detailed_schema_info(db)
+            db_counts = counts[db.db_id] = {}
+            db_counts["basic"] = len(
+                tokenizer.encode_message_with_chat_template({"role": "user", "content": basic_schema})
+            )
+            db_counts["detailed"] = len(
+                tokenizer.encode_message_with_chat_template({"role": "user", "content": detailed_schema})
+            )
+
+        counts = dict(sorted(counts.items(), key=lambda item: item[1]["detailed"], reverse=True))
+        results[dataset.name] = counts
+
+    with open(out_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+
+if __name__ == "__main__":
+    out_path = Path("./notes/schema_token_counts.json")
+    get_tokens_per_db(out_path)
+    # from sqlslm.bird.db_metadata import load_or_create_db_metadata
+
+    # db_meta = load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
+    # print(get_detailed_schema_info(db_meta.databases["works_cycles"]))
+
+    # print("\n\n" + "=" * 80 + "\n\n")
+    # print(get_basic_schema_info(db_meta.databases["works_cycles"]))
