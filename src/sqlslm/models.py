@@ -75,7 +75,7 @@ class DbDescriptions:
 
 
 class DatabaseInfos(BaseModel):
-    name: str
+    name: datasets.BirdDatabaseName
     databases: dict[str, DbInfo]
 
     @property

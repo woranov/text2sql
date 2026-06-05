@@ -4,14 +4,16 @@ import logging
 import signal
 import threading
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import BaseModel, ConfigDict, Field
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 from vllm import SamplingParams
@@ -23,11 +25,16 @@ from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
 
 from sqlslm import models
 from sqlslm.logging import redirect_logging_to_tqdm_async
-from sqlslm.methods.config import Config, Runtime
+from sqlslm.methods.config import Config, ConfigArgs, Runtime
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.prompts import format_system_prompt, format_user_prompt
 from sqlslm.methods.state import CustomState
 from sqlslm.methods.tools import LLMInputError, SimpleTool, Toolkit
+
+if TYPE_CHECKING:
+    from vllm import AsyncEngineArgs as AsyncEngineArgsT
+else:
+    AsyncEngineArgsT = Any
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +107,16 @@ class ToolDispatcher:
             return str(f"Error: Failed to execute tool {tool_call.function.name} with error: {e}")
 
 
-def parquet_writer_worker(write_queue: Queue[list[dict[str, Any]] | None], output_dir: Path, schema: pa.Schema):
+@dataclass
+class Progress:
+    completed: int = 0
+    total: int = 0
+    failed_trajectories: int = 0
+
+
+def parquet_writer_worker(
+    write_queue: Queue[list[dict[str, Any]] | None], output_dir: Path, schema: pa.Schema, progress: Progress
+):
     output_dir.mkdir(parents=True, exist_ok=True)
     chunk_idx = 0
 
@@ -120,6 +136,7 @@ def parquet_writer_worker(write_queue: Queue[list[dict[str, Any]] | None], outpu
             table = pa.Table.from_pylist(batch_results, schema=schema)
             file_path = output_dir / f"chunk_{chunk_idx:04d}.parquet"
             pq.write_table(table, file_path)
+            progress.completed += len(batch_results)
             logger.info(f"Saved {len(batch_results)} training instances to {file_path}")
             chunk_idx += 1
 
@@ -174,32 +191,81 @@ CHAT_TEMPLATE_KWARGS_NO_THINKING = {
 }
 
 
-@dataclass(kw_only=True)
-class VLLMConfig:
-    engine_args: AsyncEngineArgs
+class InferenceArgs(BaseModel):
+    model: str
+    engine_args: AsyncEngineArgsT = Field(exclude=True)
     sampling_params: SamplingParams = QWEN3_5_NON_THINKING_REASONING_PARAMS
     chat_template_kwargs: dict[str, Any] = field(default_factory=lambda: CHAT_TEMPLATE_KWARGS_NO_THINKING)
     max_generation_time: float | None = 300.0
     max_concurrent_entries: int
-    chunk_size: int
-    output_dir: Path
+
+
+class FullExperimentConfig(BaseModel):
+    output_dir: Path = Field(exclude=True)
+    config_args: ConfigArgs
+    inference_args: InferenceArgs
+    writer_chunk_size: int
+    dataset_name: str
+    status: str = "pending"
+    progress: Progress = Field(default_factory=Progress)
+
+    def with_dataset(self, dataset: Collection[models.SupportsInference]) -> "FullExperimentConfigWithDataset":
+        return FullExperimentConfigWithDataset(
+            output_dir=self.output_dir,
+            writer_chunk_size=self.writer_chunk_size,
+            config_args=self.config_args,
+            inference_args=self.inference_args,
+            dataset_name=self.dataset_name,
+            status=self.status,
+            progress=self.progress,
+            dataset=dataset,
+        )
+
+    def save(self):
+        save_path = self.output_dir / "config.json"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        save_path.write_text(self.model_dump_json(indent=2))
+
+    @classmethod
+    def load(cls, path: Path) -> "FullExperimentConfig":
+        return cls.model_validate_json(path.read_text())
+
+
+class FullExperimentConfigWithDataset(FullExperimentConfig):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    dataset: Collection[models.SupportsInference] = Field(exclude=True)
 
 
 @redirect_logging_to_tqdm_async
-async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
-    dataset = config.data
-    if isinstance(dataset, str):
-        dataset = Path(dataset)
-    if isinstance(dataset, Path):
-        dataset = [
-            models.ExampleEntry.model_validate_json(line, strict=False) for line in dataset.read_text().splitlines()
-        ]
+async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset):
+    config = Config.from_args(experiment_config.config_args)
+    vllm_config = experiment_config.inference_args
+    dataset = experiment_config.dataset
+    progress = experiment_config.progress
+    progress.total = len(dataset)
 
     semaphore = asyncio.Semaphore(vllm_config.max_concurrent_entries)
 
+    experiment_config.save()
+
+    def _update_status(*, error: Exception | None = None, message: str | None = None):
+        new_status = ""
+        if message is not None:
+            new_status += message
+        if error is not None:
+            if new_status:
+                new_status += ": "
+            new_status += str(error)
+
+        if new_status:
+            experiment_config.status = new_status
+
+        experiment_config.save()
+
+    progress = Progress(total=len(dataset))
     save_queue = Queue()
     writer_thread = threading.Thread(
-        target=parquet_writer_worker, args=(save_queue, vllm_config.output_dir, dataset_schema)
+        target=parquet_writer_worker, args=(save_queue, experiment_config.output_dir, dataset_schema, progress)
     )
     writer_thread.start()
 
@@ -218,7 +284,7 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
     engine = AsyncLLMEngine.from_engine_args(vllm_config.engine_args)
     sampling_params = vllm_config.sampling_params
     tokenizer = AutoTokenizer.from_pretrained(vllm_config.engine_args.model, trust_remote_code=True)
-    chunk_size = vllm_config.chunk_size
+    writer_chunk_size = experiment_config.writer_chunk_size
 
     current_chunk = []
     pbar = tqdm(total=len(dataset), desc="Agent Trajectories", unit="req")
@@ -235,16 +301,22 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
                     chat_template_kwargs=vllm_config.chat_template_kwargs,
                     max_generation_time=vllm_config.max_generation_time,
                 )
+                if result["error"]:
+                    progress.failed_trajectories += 1
+                    pbar.set_postfix({"failed": progress.failed_trajectories})
+
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"Catastrophic failure on entry {getattr(entry, 'question_id', 'unknown')}", exc_info=True)
-                raise RuntimeError(f"Processing failed for entry {getattr(entry, 'question_id', 'unknown')}") from e
+                err_msg = f"Catastrophic failure on entry {getattr(entry, 'question_id', 'unknown')}"
+                _update_status(error=e, message=err_msg)
+                logger.error(err_msg, exc_info=True)
+                raise RuntimeError(err_msg) from e
 
             current_chunk.append(result)
             pbar.update(1)
 
-            if len(current_chunk) >= chunk_size:
+            if len(current_chunk) >= writer_chunk_size:
                 chunk_to_flush = list(current_chunk)
                 current_chunk.clear()
                 save_queue.put_nowait(chunk_to_flush)
@@ -252,9 +324,11 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
     tasks = [asyncio.create_task(bounded_process(entry)) for entry in dataset]
     try:
         await asyncio.gather(*tasks)
+        _update_status(message="completed")
 
     except asyncio.CancelledError:
         logger.warning("Batch inference cancelled. Cleaning up tasks...")
+        _update_status(message="cancelled")
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -262,6 +336,7 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
 
     except Exception as main_e:
         logger.error(f"Aborting batch inference due to failure: {main_e}")
+        _update_status(error=main_e, message="aborting due to error")
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -283,8 +358,16 @@ async def run_batch_inference(config: Config, vllm_config: VLLMConfig):
 
         await asyncio.to_thread(save_queue.join)
         writer_thread.join()
+        _update_status()  # trigger save
 
         logger.info("Writer thread closed safely.")
+
+
+class EntryResult(TypedDict):
+    question_id: str
+    total_agent_turns: int
+    messages: list[dict[str, Any]]
+    error: str | None
 
 
 async def process_entry(
@@ -296,7 +379,7 @@ async def process_entry(
     chat_template_kwargs: dict[str, Any],
     example: models.SupportsInference,
     max_generation_time: float | None,
-):
+) -> EntryResult:
     state = CustomState(
         db_env=config.db_env,
         search_env=config.search_env,
@@ -355,14 +438,14 @@ async def process_entry(
             assert final_output is not None, "Error: No output generated by the model."
         except TimeoutError:
             error_msg = f"Generation timed out on turn {agent_turns}. Engine likely deadlocked."
-            messages.append({"role": "assistant", "content": f"System Error: {error_msg}"})
+            messages.append({"role": "system", "content": f"System Error: {error_msg}"})
             break
         except asyncio.CancelledError:
             await engine.abort(request_id)
             raise
         except Exception as e:
             error_msg = f"Generation failed on turn {agent_turns}: {str(e)}"
-            messages.append({"role": "assistant", "content": f"System Error: {error_msg}"})
+            messages.append({"role": "system", "content": f"System Error: {error_msg}"})
             break
 
         agent_turns += 1
@@ -403,7 +486,8 @@ async def process_entry(
                 }
             )
     else:
-        messages.append({"role": "assistant", "content": "Error: Max turns reached"})
+        error_msg = f"Max turns ({config.max_turns}) reached without reaching a final answer."
+        messages.append({"role": "system", "content": "Error: Max turns reached"})
 
     return {
         "question_id": question_id,
