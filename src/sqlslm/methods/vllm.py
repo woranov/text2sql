@@ -22,6 +22,7 @@ from vllm.engine.async_llm_engine import AsyncLLMEngine
 from vllm.entrypoints.openai.engine.protocol import ToolCall
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from sqlslm import models
 from sqlslm.logging import redirect_logging_to_tqdm_async
@@ -262,7 +263,6 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
 
         experiment_config.save()
 
-    progress = Progress(total=len(dataset))
     save_queue = Queue()
     writer_thread = threading.Thread(
         target=parquet_writer_worker, args=(save_queue, experiment_config.output_dir, dataset_schema, progress)
@@ -442,6 +442,10 @@ async def process_entry(
             break
         except asyncio.CancelledError:
             await engine.abort(request_id)
+            raise
+        except EngineDeadError as e:
+            error_msg = f"Engine dead error on turn {agent_turns}: {str(e)}"
+            messages.append({"role": "system", "content": f"System Error: {error_msg}"})
             raise
         except Exception as e:
             error_msg = f"Generation failed on turn {agent_turns}: {str(e)}"
