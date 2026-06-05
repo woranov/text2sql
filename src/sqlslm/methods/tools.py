@@ -4,7 +4,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, override
 
 from langchain.tools import BaseTool, tool
 from langchain_core.tools import BaseToolkit, StructuredTool
@@ -73,8 +73,8 @@ def get_column_info(columns: list[str], *, runtime: ToolRuntime):
     Fetches column information from the database schema. Columns must be provided as a string "{table}.{column}".
     """
 
-    if not isinstance(columns, list):
-        raise LLMInputError("'columns' must be a list of strings in the format '{table}.{column}'.")
+    if not isinstance(columns, list):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise LLMInputError("'columns' must be a list of strings in the format '{table}.{column}'.")  # pyright: ignore[reportUnreachable]
 
     db_env = runtime.state.get("db_env")
     if db_env is None:
@@ -132,7 +132,7 @@ async def run_sql(sql: str, *, runtime: ToolRuntime):
 class SimpleTool:
     name: str
     fn: Callable[..., Any | Awaitable[Any]]
-    schema: dict
+    schema: dict[str, Any]
 
     @classmethod
     def from_langchain_tool(cls, tool: StructuredTool) -> SimpleTool:
@@ -162,8 +162,10 @@ class SimpleTool:
 
 class Toolkit(BaseToolkit):
     def __init__(self, tools: list[BaseTool] | None = None):
+        super().__init__()
         self._tools = tools or [search, get_column_info, run_sql]
 
+    @override
     def get_tools(self) -> list[BaseTool]:
         return self._tools
 

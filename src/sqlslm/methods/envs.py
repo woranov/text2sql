@@ -153,7 +153,7 @@ class SemanticSearchEnvironment:
         points = self.retriev_fn(
             client=self.client, query=query, target_db_id=target_db_id, target_table_name=target_table_name
         )
-        return [cast("ColumnPayload", point.payload) for point in points]
+        return [cast("ColumnPayload", point.payload) for point in points]  # pyright: ignore[reportInvalidCast]
 
     async def search_async(
         self, query: str, target_db_id: str, target_table_name: str | None = None

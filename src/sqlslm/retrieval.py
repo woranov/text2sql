@@ -14,20 +14,19 @@ from sqlslm.models import DatabaseInfos
 
 logger = logging.getLogger(__name__)
 
-CUDA_AVAILABLE = "CUDAExecutionProvider" in onnxruntime.get_available_providers()
+CUDA_AVAILABLE = (
+    os.environ.get("EMBEDDINGS_USE_CUDA", "").lower() not in {"0", "false", "no"}
+    and "CUDAExecutionProvider" in onnxruntime.get_available_providers()
+)
 
-if CUDA_AVAILABLE:
-    BATCH_SIZE = 512
-    PARALLEL = 4
-else:
-    BATCH_SIZE = 64
-    PARALLEL = 1
+BATCH_SIZE = 512 if CUDA_AVAILABLE else 64
+PARALLEL = 4 if CUDA_AVAILABLE else 1
 
 
 def _create_qdrant_client(qdrant_url: str) -> QdrantClient:
     """Create QdrantClient from URL/path. Supports file paths, file:// URIs, and http(s):// URLs."""
     if qdrant_url.startswith(("http://", "https://")):
-        return QdrantClient(url=qdrant_url, api_key=os.getenv("QDRANT_API_KEY"))  # pyright: ignore[reportArgumentType]
+        return QdrantClient(url=qdrant_url, api_key=os.getenv("QDRANT_API_KEY"))
     else:
         return QdrantClient(path=qdrant_url)
 
@@ -66,7 +65,7 @@ class ColumnPayload(TypedDict):
     raw_text: str
 
 
-def get_all_collection_ids(client, collection_name: str, batch_size: int = 10000) -> set:
+def get_all_collection_ids(client: QdrantClient, collection_name: str, batch_size: int = 10000) -> set[str]:
     existing_ids = set()
     next_page_offset = None
 
