@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+from sqlslm.bird import paths
 from sqlslm.config import config
 
 BIRD_DIR = config.DATA_ROOT / "datasets/bird-bench"
@@ -14,11 +15,15 @@ BIRD_DEV_MINI_DIR = BIRD_DIR / "bird_dev_mini_annotations"
 BIRD_DEV_ARCWISE_DIR = BIRD_DIR / "bird_dev_arcwise_annotations"
 
 BIRD_DB_META_OUTPUT_DIR = config.DATA_ROOT / "datasets"
-BIRD_OUTPUTS_DIR = config.DATA_ROOT / "data/processed"
+BIRD_PROCESSED_DIR = paths.PROCESSED_DIR
+BIRD_REFINED_DIR = paths.REFINED_DIR
+
+
+type BirdDatabaseName = Literal["bird-train", "bird-dev", "train", "dev"]
 
 
 class BirdDatabases(NamedTuple):
-    name: str
+    name: BirdDatabaseName
     databases_path: Path
     descriptions_path: Path
     descriptions_type: Literal["csv", "json"]
@@ -35,7 +40,7 @@ class BirdDataset(NamedTuple):
 
     @property
     def outputs_dir(self) -> Path:
-        return BIRD_OUTPUTS_DIR / self.name
+        return BIRD_PROCESSED_DIR / self.name
 
     @property
     def ground_truths_path(self) -> Path:
@@ -99,14 +104,40 @@ BIRD_TRAIN_REVISQL = BirdDataset(
     annotations_path=BIRD_TRAIN_REVISQL_DIR / "bird-verified-train.json",
 )
 
+BIRD_TRAIN_MERGED = BirdDataset(
+    name="bird-train-merged",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged.jsonl",
+)
 
-database_map_user = {
+BIRD_TRAIN_POLISHED = BirdDataset(
+    name="bird-train-polished",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-polished.jsonl",
+)
+
+BIRD_TRAIN_POLISHED_TRAIN_SPLIT = BirdDataset(
+    name="bird-train-polished-train-split",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-polished.train.jsonl",
+)
+
+BIRD_TRAIN_POLISHED_DEV_SPLIT = BirdDataset(
+    name="bird-train-polished-dev-split",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-polished.dev.jsonl",
+)
+
+
+database_map_user: dict[BirdDatabaseName, BirdDatabases] = {
     "train": BIRD_DB_TRAIN,
     "dev": BIRD_DB_DEV,
 }
 
 
-database_map = {database.name: database for database in database_map_user.values()}
+database_map: dict[BirdDatabaseName, BirdDatabases] = {
+    database.name: database for database in database_map_user.values()
+}
 
 dataset_map_user = {
     "train": BIRD_TRAIN_FILTERED,
@@ -116,6 +147,10 @@ dataset_map_user = {
     "dev-mini": BIRD_DEV_MINI,
     "train-original": BIRD_TRAIN_ORIGINAL,
     "train-filtered": BIRD_TRAIN_FILTERED,
+    "train-merged": BIRD_TRAIN_MERGED,
+    "train-polished": BIRD_TRAIN_POLISHED,
+    "train-custom-split-train": BIRD_TRAIN_POLISHED_TRAIN_SPLIT,
+    "train-custom-split-dev": BIRD_TRAIN_POLISHED_DEV_SPLIT,
     "dev-20240627": BIRD_DEV_ORIGINAL,
     "dev-20251106": BIRD_DEV_NEW,
 }
