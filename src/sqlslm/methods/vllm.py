@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 from vllm import SamplingParams
@@ -35,7 +35,7 @@ from sqlslm.methods.tools import LLMInputError, SimpleTool, Toolkit
 if TYPE_CHECKING:
     from vllm import AsyncEngineArgs as AsyncEngineArgsT
 else:
-    AsyncEngineArgsT = Any
+    AsyncEngineArgsT = Any | None
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +194,7 @@ CHAT_TEMPLATE_KWARGS_NO_THINKING = {
 
 class InferenceArgs(BaseModel):
     model: str
-    engine_args: AsyncEngineArgsT = Field(exclude=True)
+    engine_args: AsyncEngineArgsT = Field(default=None, exclude=True)  # pyright: ignore[reportAssignmentType]
     sampling_params: SamplingParams = QWEN3_5_NON_THINKING_REASONING_PARAMS
     chat_template_kwargs: dict[str, Any] = field(default_factory=lambda: CHAT_TEMPLATE_KWARGS_NO_THINKING)
     max_generation_time: float | None = 300.0
@@ -209,6 +209,13 @@ class FullExperimentConfig(BaseModel):
     dataset_name: str
     status: str = "pending"
     progress: Progress = Field(default_factory=Progress)
+
+    @model_validator(mode="before")
+    @classmethod
+    def inject_context_vars(cls, data: Any, info: ValidationInfo) -> Any:
+        if isinstance(data, dict) and info.context and "output_dir" in info.context:
+            data["output_dir"] = str(info.context["output_dir"])
+        return data
 
     def with_dataset(self, dataset: Collection[models.SupportsInference]) -> "FullExperimentConfigWithDataset":
         return FullExperimentConfigWithDataset(
@@ -229,7 +236,7 @@ class FullExperimentConfig(BaseModel):
 
     @classmethod
     def load(cls, path: Path) -> "FullExperimentConfig":
-        return cls.model_validate_json(path.read_text())
+        return cls.model_validate_json(path.read_text(), context={"output_dir": path.parent})
 
 
 class FullExperimentConfigWithDataset(FullExperimentConfig):
