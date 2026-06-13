@@ -37,6 +37,7 @@ class ConfigArgs:
 class Config:
     tools: Toolkit = field(default_factory=Toolkit)
     schema_detail: Literal["basic", "detailed"]
+    include_evidence: bool = True
     db_env: DbEnvironment
     search_env: SemanticSearchEnvironment | None = None
     max_turns: int = 10
