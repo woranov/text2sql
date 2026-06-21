@@ -2907,7 +2907,7 @@ requires-dist = [
     { name = "langchain-openrouter", specifier = ">=0.2.3" },
     { name = "langgraph", specifier = ">=1.2.4" },
     { name = "openai", specifier = ">=2.33.0" },
-    { name = "openrouter", specifier = ">=0.9.1" },
+    { name = "openrouter", specifier = ">=0.10.0" },
     { name = "orjson", specifier = ">=3.11.9" },
     { name = "pandas", specifier = ">=3.0.2" },
     { name = "pip", specifier = ">=26.0.1" },
