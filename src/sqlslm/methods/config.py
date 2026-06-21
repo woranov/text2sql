@@ -9,7 +9,7 @@ from sqlslm.bird import datasets
 from sqlslm.bird.db_metadata import load_or_create_db_metadata
 from sqlslm.methods.envs import DbEnvironment, SemanticSearchEnvironment
 from sqlslm.methods.state import BaseCustomState, CustomState
-from sqlslm.methods.tools import Toolkit, get_column_info, run_sql, search
+from sqlslm.methods.tools import AgentTool, AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 
 class Runtime:
@@ -35,7 +35,7 @@ class ConfigArgs:
 
 @dataclass(kw_only=True)
 class Config:
-    tools: Toolkit = field(default_factory=Toolkit)
+    tools: AgentToolkit
     schema_detail: Literal["basic", "detailed"]
     include_evidence: bool = True
     db_env: DbEnvironment
@@ -44,14 +44,6 @@ class Config:
 
     @classmethod
     def from_args(cls: type[Self], args: ConfigArgs) -> Self:
-        tool_names = args.tools
-        tools: list[BaseTool] = []
-        all_tools = {tool.name: tool for tool in (get_column_info, run_sql, search)}
-        for tool_name in tool_names:
-            if tool_name not in all_tools:
-                raise ValueError(f"Unknown tool name: {tool_name}. Available tools: {list(all_tools.keys())}")
-            tools.append(all_tools[tool_name])
-
         name_to_db = collections.ChainMap(datasets.database_map, datasets.database_map_user)
         dbs: list[models.DatabaseInfos] = []
         for name in args.enable_db_env_for or []:
@@ -65,10 +57,19 @@ class Config:
 
         db_env = DbEnvironment(*dbs)
         search_env = SemanticSearchEnvironment() if args.enable_search_env else None
+
+        tool_names = args.tools
+        tools: list[BaseTool | type[AgentTool]] = []
+        all_tools = {tool.name: tool for tool in (SearchTool, GetColumnInfoTool, RunSQLTool)}
+        for tool_name in tool_names:
+            if tool_name not in all_tools:
+                raise ValueError(f"Unknown tool name: {tool_name}. Available tools: {list(all_tools.keys())}")
+            tools.append(all_tools[tool_name])
+
         max_turns = args.max_turns
 
         return cls(
-            tools=Toolkit(tools),
+            tools=AgentToolkit(tools, search_env=search_env, db_env=db_env),
             schema_detail=args.schema_detail,
             db_env=db_env,
             search_env=search_env,

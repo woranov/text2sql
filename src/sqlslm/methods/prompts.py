@@ -2,6 +2,14 @@ from typing import TypedDict, Unpack
 
 from jinja2.sandbox import SandboxedEnvironment
 
+# TODO: NULL SAFTEY
+# E.g., aggressively use COALSECE and NULL checks.
+# Example pitfall: text column `x` allows null. `x <> 'string'` will not return rows where `x` is null, even if the
+#   question implies they should be included. Resolved `NULL <> 'string'` will evaluate as unknown => FALSE in
+#     WHERE clause.
+#   Solution: `x <> 'string' OR x IS NULL` or `COALESCE(x, 'NULL') <> 'string'` (if 'NULL' is not a real value in
+#     the column).
+
 # ruff: disable[E501]
 SYSTEM_PROMPT = """\
 You are a professional data engineer and SQL expert. Your task is to deeply understand database schemas, external knowledge, and user intent to generate accurate, efficient, and valid SQL queries. You must strictly rely on the provided schema metadata and never hallucinate tables, columns, or relationships.
@@ -21,6 +29,7 @@ Before generating the final query, you must think through the logic step-by-step
 {% if enable_tools %}
 # Tools:
 You have access to tools to verify schema relationships or explore the database before writing your final query.
+IMPORTANT: Do not proceed generating the final SQL query until you have fully validated **all** business keywords and semantics of the user questions and found definite matches for the entire question.
 
 # Output Format:
 Respond strictly in one of the following two ways. Do not mix the structures:

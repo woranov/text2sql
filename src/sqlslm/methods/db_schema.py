@@ -14,6 +14,14 @@ def quote_identifier(identifier: str) -> str:
     return identifier
 
 
+def canonicalize_identifier(identifier: str | tuple[str, str]) -> str:
+    parts = identifier.split(".") if isinstance(identifier, str) else list(identifier)
+
+    parts = [part.strip('"`') for part in parts]
+
+    return ".".join(quote_identifier(part) for part in parts)
+
+
 def repr_value(value: str | float | int | None, max_length: int = 50) -> str:
     out = value
 
@@ -121,12 +129,14 @@ def get_tokens_per_db(out_path: Path, model="Qwen/Qwen3.5-0.8B-Base"):
 
 
 if __name__ == "__main__":
-    out_path = Path("./notes/schema_token_counts.json")
-    get_tokens_per_db(out_path)
-    # from sqlslm.bird.db_metadata import load_or_create_db_metadata
+    # out_path = Path("./notes/schema_token_counts.json")
+    # get_tokens_per_db(out_path)
+    from sqlslm.bird.db_metadata import load_or_create_db_metadata
 
-    # db_meta = load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
-    # print(get_detailed_schema_info(db_meta.databases["works_cycles"]))
+    db_meta = load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
+    print(get_detailed_schema_info(db_meta.databases["works_cycles"]))
 
-    # print("\n\n" + "=" * 80 + "\n\n")
-    # print(get_basic_schema_info(db_meta.databases["works_cycles"]))
+    print("\n\n" + "=" * 80 + "\n\n")
+    print(get_basic_schema_info(db_meta.databases["works_cycles"]))
+    out_path = Path("./notes/works_cycles_micro_schema_context.txt")
+    out_path.write_text(get_detailed_schema_info(db_meta.databases["works_cycles"]))

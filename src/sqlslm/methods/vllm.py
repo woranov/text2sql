@@ -30,7 +30,7 @@ from sqlslm.methods.config import Config, ConfigArgs, Runtime
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.prompts import format_system_prompt, format_user_prompt
 from sqlslm.methods.state import CustomState
-from sqlslm.methods.tools import LLMInputError, SimpleTool, Toolkit
+from sqlslm.methods.tools import AgentToolkit, LLMInputError, SimpleTool
 
 if TYPE_CHECKING:
     from vllm import AsyncEngineArgs as AsyncEngineArgsT
@@ -74,7 +74,7 @@ dataset_schema = pa.schema(
 
 
 class ToolDispatcher:
-    def __init__(self, toolkit: Toolkit):
+    def __init__(self, toolkit: AgentToolkit):
         self._toolkit = toolkit
         self._tools = {tool.name: tool for tool in toolkit.get_simple_tools()}
 
