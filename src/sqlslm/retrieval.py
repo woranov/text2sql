@@ -1,7 +1,8 @@
+import contextlib
 import logging
 import os
 import uuid
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import onnxruntime
 from fastembed import SparseTextEmbedding, TextEmbedding
@@ -28,7 +29,15 @@ def _create_qdrant_client(qdrant_url: str) -> QdrantClient:
     if qdrant_url.startswith(("http://", "https://")):
         return QdrantClient(url=qdrant_url, api_key=os.getenv("QDRANT_API_KEY"))
     else:
-        return QdrantClient(path=qdrant_url)
+        client = QdrantClient(path=qdrant_url)
+        orig_close = client.close
+
+        def _patched_close(*args: Any, **kwargs: Any):
+            with contextlib.suppress(ImportError):
+                return orig_close(*args, **kwargs)
+
+        client.close = _patched_close
+        return client
 
 
 client = _create_qdrant_client(config.QDRANT_URI)
