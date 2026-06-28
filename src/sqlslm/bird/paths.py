@@ -10,6 +10,7 @@ DEFAULT_MERGED_PROCESSED_PATH = PROCESSED_DIR / "bird-train-merged/processed.jso
 
 DEFAULT_MERGED_REFINED_PATH = REFINED_DIR / "bird-train-merged.jsonl"
 DEFAULT_MERGED_POLISHED_PATH = REFINED_DIR / "bird-train-merged-polished.jsonl"
+DEFAULT_MERGED_POLISHED_TRAIN_PATH = REFINED_DIR / "bird-train-merged-polished.train.jsonl"
 
 DEFAULT_MERGED_REFINED_MISMATCHES_FILENAME = "result-mismatches.csv"
 DEFAULT_MERGED_REFINED_MISMATCHES_MANUAL_LABELED_FILENAME = "result-mismatches-labeled.csv"

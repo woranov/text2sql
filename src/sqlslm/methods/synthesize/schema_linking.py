@@ -1,46 +1,57 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import operator
 import os
-import re
+import random
 import uuid
-from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypedDict, cast, override
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypedDict, cast
 
 import dotenv
 import yaml
 from jinja2.sandbox import SandboxedEnvironment
 from langchain.agents import create_agent
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, dynamic_prompt
+from langchain.agents.middleware.types import ModelRequest, dynamic_prompt
 from langchain.messages import (
-    AIMessage,
     AnyMessage,
     ContentBlock,
     HumanMessage,
-    RemoveMessage,
-    SystemMessage,
     ToolMessage,
 )
 from langchain.tools import tool
 from langchain_core.messages import BaseMessage
 from langchain_openrouter import ChatOpenRouter
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.runtime import Runtime
 from langgraph.types import Command
-from openrouter import OpenRouter
-from pydantic import BaseModel
 
 from sqlslm import models, optimize_sql
-from sqlslm.bird import datasets, db_metadata
+from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.config import Config
 from sqlslm.methods.db_schema import canonicalize_identifier, get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.envs import DbEnvironment, SemanticSearchEnvironment
-from sqlslm.methods.middlewares import SqlFixMiddleware
-from sqlslm.methods.state import CustomStateLangchain as CustomState
 from sqlslm.methods.tools import AgentToolkit
 
 from .decomposition import QueryPlan
+from .shared import (
+    RENDER_SQL_WITH_RESULTS_FN,
+    RESULTS_SUMMARY_FN,
+    TEMP_WARNING_MAKE,
+    BaseSynthesisState,
+    ExecutedQuery,
+    LinkingTrace,
+    LiveCleanupMiddleware,
+    MiddlewareContext,
+    ResultsSummary,
+    SqlFixMiddleware,
+    StepResult,
+    StepResults,
+    cleanup_trace,
+    summarize_results,
+)
+
+logger = logging.getLogger(__name__)
 
 dotenv.load_dotenv()
 
@@ -77,11 +88,48 @@ Before invoking any tools, conduct your internal monologue inside `<reasoning>` 
 1. Understand Intent: Decompose the user's objective.
 2. Map Entities & Compound Logic: For each domain/concept, plan the exact JOIN paths and filters needed. Critically parse tool observations for compound business logic. If a definition requires multiple constraints, list all required columns.
 {% endif %}
-3. Formulate Aggregations: If counts, ratios, or aggregates are requested, verify if `COUNT(*)`, `COUNT(id)`, or `COUNT(DISTINCT id)` is required based on the schema structure and sample values.
-4. SQL Behavior Check: Explicitly declare your aggregation strategy (e.g., "Because table X and Y have a many-to-many relationship, joining them will duplicate rows. I must use COUNT(DISTINCT table_x.id), meaning table_x.id is required").
-5. Self-Correct: If you realize an assumption is wrong, or if you missed a secondary condition in a text description, correct it naturally in your reasoning.
-6. Anti-Redundancy Check (CRITICAL): Before calling any tool, explicitly check if you already possess the required information. If the `search` tool just returned the description and sample values for a column, you MUST NOT call `get_column_info` on that same column. Move directly to the next logical step or call `note_columns`.
+3. Anticipate SQL Requirements: Apply <schema_linking_rules> explicitly. For each identified concept, ask:
+   - Is this a ratio/percentage column? → also extract the count denominator or the associated count for weighted averages.
+   - Is this an extremum query? → extract the ranking column even if not in SELECT.
+   - Will any column be used in a negative filter? → note its nullability.
+   - Are there join paths? → extract all intermediate PKs and FKs.
+4. Self-Correct: If you realize an assumption is wrong, or if a verification query returns zero rows when you expected data to exist, treat this as a definitive signal that an assumption is incorrect — not as confirmation that the data is absent. The question has a valid answer in this database. Re-examine your column choices and filter values, cross-check against the evidence, and pivot to alternative columns before concluding your exploration.
+5. Anti-Redundancy Check (CRITICAL): Before calling any tool, explicitly check if you already possess the required information. If the `search` tool just returned the description and sample values for a column, you MUST NOT call `get_column_info` on that same column. Move directly to the next logical step or call `note_columns`.
 </reasoning_process>
+
+<schema_linking_rules>
+Schema linking is not just surface-level column identification — it must anticipate the full SQL logic required to correctly answer the question. The following rules govern which columns must be extracted even when they are not directly named in the question.
+
+**Ratio and Percentage Queries: Always Extract the Denominator**
+When a question asks for a percentage, rate, or proportion stored as a pre-computed column (e.g., `pct_international_students`), you MUST also extract the corresponding population count column (e.g., `num_students`). The SQL generation stage may need to compute a weighted average rather than a simple AVG — which requires both the ratio column and the count column. Extracting only the ratio column forecloses this option entirely.
+Trigger: any column whose name or description contains "percent", "pct", "rate", "ratio", "share", or similar.
+
+**Extremum Queries: Extract the Ranking Column**
+When the question asks for the most/least/highest/lowest entity, extract the column being ranked even if it will not appear in the SELECT output. SQL generation needs it to construct a tie-safe comparison (`WHERE col = (SELECT MAX(col) ...)`) rather than being forced into `ORDER BY ... LIMIT 1`.
+
+**Aggregation Columns: Extract the Count Anchor**
+When the question asks to count or aggregate entities, extract the primary key of the entity being counted. This enables `COUNT(DISTINCT id)` in SQL generation when joins would otherwise inflate counts. Do not assume `COUNT(*)` is always correct — the primary key must be available for SQL generation to make that determination.
+
+**Nullable Filter Columns**
+When a column will be used in a negative or exclusion filter (`<> 'value'`, `NOT LIKE`, `NOT IN`), and the column allows NULL, note this in your reasoning. SQL generation must decide whether NULL rows should be included or excluded — but it can only do so if the column is extracted and its nullability is known.
+
+**Join Path Completeness**
+Extract every primary key and foreign key in the join path, even those that will not appear in the final output. Intermediate linking columns are required for SQL generation to construct correct JOIN conditions.
+
+**Date and Time Columns: Surface the Stored Format**
+When a question involves date comparisons, date ordering, or date part extraction, run `SELECT DISTINCT col FROM table LIMIT 5` on the date column to surface the actual stored format. SQL generation cannot determine whether to use direct comparison, `strftime()`, `julianday()`, or string manipulation without knowing the format. A column typed as TEXT in SQLite may store dates as "YYYY-MM-DD", "MM/DD/YYYY", "Month DD, YYYY", or a Julian day number.
+
+**Composite Primary Keys: Extract All Parts**
+When a table's primary key spans multiple columns, extract every column that forms the key — not just the most semantically obvious one. `COUNT(DISTINCT single_col)` on a composite-keyed table will overcount or undercount depending on the distribution. SQL generation needs all parts to construct `COUNT(DISTINCT (col1, col2))` or an equivalent subquery.
+
+**Window Function Prerequisites: Extract the Ordering Column**
+When a question implies ranking, recency, or ordering within a group ("most recent X per Y", "top N per group", "first occurrence of"), SQL generation will need a window function with an `ORDER BY` clause inside the window. Extract the ordering column — typically a date, timestamp, or sequence number — even if it appears nowhere in the question text and will not appear in the output.
+
+**Table Grain Identification**
+Before finalizing columns for any aggregation query, establish what a single row in the relevant table represents. When a categorical column's description reveals codes meaning "all" or "total" alongside specific breakdown codes, the table encodes multiple granularity levels in the same rows. Note this explicitly — SQL generation must filter to a consistent grain before aggregating, otherwise breakdown rows and their pre-rolled totals will both be included in the sum.
+
+**Critical instruction for trace synthesis:** Apply these rules as internalized SQL expertise. Never reference them by rule number or name in your reasoning or review. Your output should reflect the underlying logic (e.g., "joining these tables before aggregating will duplicate rows, so I must use COUNT(DISTINCT id)" or "this column allows NULL, so a negative filter must account for that with OR col IS NULL") not the rule taxonomy ("Rule 4 applies here"). A well-trained engineer does not cite a style guide — they reason from first principles.
+</schema_linking_rules>
 
 <tools_usage>
 You have access to tools to explore the database. DO NOT stop until you have validated all business keywords and semantics {% if is_multi_step %}required for this step{% endif %}.
@@ -91,6 +139,8 @@ You have access to tools to explore the database. DO NOT stop until you have val
 - `run_sql`: Execute queries strictly to verify assumptions, check sample values, or confirm column presence. Do NOT write the final, complete SQL query. Limit usage to exploratory checks:
   * Categorical: `SELECT DISTINCT [column] FROM [table] LIMIT 10`
   * Freeform strings: `SELECT DISTINCT [column] FROM [table] WHERE [column] LIKE '%[keyword]%' LIMIT 10`. For multi-word filters, use `WHERE [column] ILIKE '%[word1]%[word2]%' LIMIT 10`. For complex patterns, use `WHERE [column] REGEXP '[pattern]'`
+
+  - Pagination: Results are capped at 10 rows per query. Use `OFFSET N` to page through more rows if needed (e.g., `LIMIT 10 OFFSET 10` for rows 11–20). However, if an exact-match lookup returns 0 rows, paging is not the solution — the filter value is wrong.
 - `note_columns`: Use this internal tool ONLY when you are absolutely certain you have found ALL exact columns needed {% if is_multi_step %}for the CURRENT STEP. Calling this tool signals the completion of your current task{% endif %}.
 </tools_usage>
 
@@ -124,8 +174,8 @@ I must not forget to end my reasoning with the following exact string on its own
 [Summary of findings]
 {% endif %}
 [Schema mapping logic: e.g., "most popular maps to max(avg(table1.score)) and table2.follow_count > 1000"]
-[Join & Aggregation logic: e.g., "Counting people requires COUNT(DISTINCT berson.person_id) due to join duplication with followers table"]
-[Enumerated business insights, columns, and values]
+[Join & Aggregation logic: e.g., "Counting people requires COUNT(DISTINCT person.person_id) due to join duplication with followers table"]
+[Enumerated columns, their roles, and any compound conditions — describe logical relationships only. Never mention specific values discovered via run_sql (e.g., write "filter to the maximum retention percentile for the state" not "filter to retain_percentile = 99"). SQL generation will derive concrete values dynamically via subquery.]
 <note>Let me note down these columns.</note>
 </reasoning>
 <tool_call>
@@ -140,24 +190,16 @@ I must not forget to end my reasoning with the following exact string on its own
 **CRITICAL RULE FOR HINT:** Internalize the `<context_hint>` entirely as your own organic intuition. Rationalize its contents naturally step-by-step in your `<reasoning>` as if you discovered it yourself through schema analysis. Do not explicitly acknowledge or mention the existence of a "hint" to the user or system.
 {% endif %}
 
+<task_context>
+{% if is_multi_step %}Overall plan: {% endif %}{{ plan.fixed_prose }}
+</task_context>
 
-<overall_context>
-{{ plan.fixed_prose }}
-</overall_context>
-
+{% if prefill_content -%}
 You MUST begin your first message with EXACTLY:
 ```
-<reasoning>
-{{ plan.fixed_prose }}
-
-{{ plan.steps[0].step_initial_thought }}
-
-[continued resoning]
-</reasoning>
-<tool_call>
-...
-</tool_call>
+{{ prefill_content }}
 ```
+{% endif -%}
 """
 
 USER_PROMPT = """\
@@ -166,7 +208,7 @@ Database Engine: {{ dialect }}
 Database Schema:
 {{ schema }}
 
-{% if plan.steps |length == 1 and True %}
+{% if plan.steps |length == 1 %}
 Reference Question:
 {{ question }}
 {%- if evidence %}
@@ -174,12 +216,14 @@ Reference Question:
 {%- endif %}
 {% endif %}
 
+{{ render_results_summary(summary) }}
+
 {%- if plan.steps |length > 1 %}
 You are currently only concerned with:
 <current_step>
-{{ plan.steps[0].step_initial_thought }}
+{{ plan.steps[current_step].step_initial_thought }}
 </current_step>
-Or, phrased as a question: {{ plan.steps[0].step_as_user_question }}
+Or, phrased as a question: {{ plan.steps[current_step].step_as_user_question }}
 
 Before drafting a query, find all schema elements to solve the current step only. Think step by step.
 {% else %}
@@ -189,24 +233,22 @@ Before drafting a query, find all schema elements to solve the question. Think s
 # ruff: enable[E501]
 
 env = SandboxedEnvironment()
+env.globals["render_results_summary"] = RESULTS_SUMMARY_FN
+env.globals["render_sql_with_results"] = RENDER_SQL_WITH_RESULTS_FN
 
 
 SYSTEM_PROMPT_TEMPLATE = env.from_string(SYSTEM_PROMPT)
 USER_PROMPT_TEMPLATE = env.from_string(USER_PROMPT)
 
 
-class SchemaLinkingState(CustomState):
+class SchemaLinkingState(BaseSynthesisState):
     saved_columns: Annotated[list[str], operator.add]
-    db_info: db_metadata.DbInfo
-    finished: bool
-    query_plan: QueryPlan
-    current_step: int
-    # query_composition: QueryComposition
-    with_hint: bool
     last_sql_result: Any | None
     seen_columns: set[tuple[str, str]]
     column_exploration_count: int
-    queries_executed: list[dict[str, Any]]
+    queries_executed: list[ExecutedQuery]
+    with_hint: bool
+    summary: ResultsSummary | None
 
 
 if TYPE_CHECKING:
@@ -298,56 +340,25 @@ class UserPromptInput(TypedDict):
 
 
 # temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0
-#
-openrouter = OpenRouter(api_key=os.getenv("OPENROUTER_API_KEY"))
-# llm = ChatOpenAI(
 llm = ChatOpenRouter(
     # model="qwen/qwen3.5-9b",e
     # model="qwen/qwen3.5-27b",
     model="qwen/qwen3.5-397b-a17b",
-    # model="qwen/qwen3.5-122b-a10b",
     base_url="https://openrouter.ai/api/v1",
     api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
-    # temperature=1.0,
     temperature=0.7,
     top_p=0.8,
-    # model_kwargs={"reasoning": {"enabled": True}},
     presence_penalty=1.5,
     model_kwargs=dict(
         repetition_penalty=1.0,
         top_k=20,
     ),
-    # extra_body={
-    #     # "min_p": 0.0,
-    #     # try exclude providers not supporting assistant prefill
-    #     "provider": {
-    #         "require_parameters": True,
-    #         # "only": ["novita/bf16"],
-    #         # "only": [
-    #         #     # "digitalocean",
-    #         #     "deepinfra/fp8",
-    #         #     # "together",
-    #         #     # "morph"
-    #         # ],
-    #     },
-    # },
     openrouter_provider={"require_parameters": True},
     reasoning={"enabled": True, "effort": "medium", "exclude": False},
-    # reasoning={"enabled": False},
 )
 
-# devtools.pprint(openrouter.models.list())
-# exit()
 
-# resp = openrouter.chat.send(
-#     model="qwen/qwen3.5-397b-a17b",
-#     messages=[{"role": "user", "content": "What is 123*456? Think step by step."}],
-#     reasoning={"enabled": "true"},
-# )
-# print(resp)
-# exit(0)
-
-type AgentT = CompiledStateGraph[Any, Any, SchemaLinkingState, SchemaLinkingState]
+type AgentT = CompiledStateGraph[Any, MiddlewareContext, SchemaLinkingState, SchemaLinkingState]
 
 
 def format_example(*, config: Config, state: SchemaLinkingState) -> str:
@@ -362,10 +373,12 @@ def format_example(*, config: Config, state: SchemaLinkingState) -> str:
         question=state["example"].question,
         evidence=state["example"].evidence if config.include_evidence else None,
         plan=state["query_plan"],
+        current_step=state["current_step"],
+        summary=state.get("summary"),
     )
 
 
-def create_system_prompt(state: SchemaLinkingState) -> str:
+def create_system_prompt(state: SchemaLinkingState, prefill_content: str | None = None) -> str:
     return SYSTEM_PROMPT_TEMPLATE.render(
         hint=(
             (
@@ -379,209 +392,16 @@ def create_system_prompt(state: SchemaLinkingState) -> str:
         ),
         is_multi_step=len(state["query_plan"].steps) > 1,
         plan=state["query_plan"],
+        current_step=state["current_step"],
+        prefill_content=prefill_content,
     )
 
 
 @dynamic_prompt
-def system_prompt_middleware(request: ModelRequest):
+def system_prompt_middleware(request: ModelRequest[MiddlewareContext]):
     state = cast(SchemaLinkingState, request.state)
-    prompt = create_system_prompt(state)
-    # breakpoint()
-    # print(prompt)
+    prompt = create_system_prompt(state, prefill_content=request.runtime.context.prefill_content)
     return prompt
-
-
-CLEANUP_RE = re.compile(
-    r"""
-      # 1. Match opening tag, PLUS optional (non-greedy inner text and closing tag)
-      <(?:note|proceed|overrule)\b[^>]*>(?:[\s\S]*?</(?:note|proceed|overrule)>)?
-
-      # 2. Catch any orphaned/stray closing tags
-    | </(?:note|proceed|overrule)>
-
-      # 3. Clean up natural language leaks (stops at end of sentence or line)
-      # Using \s+ because literal spaces are ignored by re.VERBOSE
-    | \s*\b(?:let\s+me|i\s+will)[^\.\n]*(?:note|proceed|overrule)[^\.\n]*\.?
-    | \s*\bi\s+am\s+confident\s+this\s+is\s+the\s+complete\s+set\s+of\s+columns[^\.\n]*\.?
-    """,
-    re.VERBOSE | re.IGNORECASE,
-)
-
-
-def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
-    if not text:
-        return ""
-
-    cleaned_text = CLEANUP_RE.sub("", text)
-
-    match = re.search(r"<reasoning\b[^>]*>(.*?)(?:</reasoning>|$)", cleaned_text, flags=re.DOTALL | re.IGNORECASE)
-
-    if match:
-        cleaned_text = match.group(1).strip()
-    else:
-        cleaned_text = re.sub(r"</reasoning\b[^>]*>", "", cleaned_text, flags=re.IGNORECASE)
-
-    cleaned_text = cleaned_text.strip()
-    if wrap_in_reasoning_tags:
-        cleaned_text = f"<reasoning>\n{cleaned_text}\n</reasoning>"
-
-    return cleaned_text
-
-
-def cleanup_trace(messages: Sequence[BaseMessage]) -> list[AnyMessage]:
-    out: list[AnyMessage] = []
-
-    for m in messages:
-        if m.type == "human":
-            out.append(cast(HumanMessage, m))
-        elif m.type == "ai":
-            cleaned_content = cleanup_message(m.text)
-            out.append(cast(AIMessage, m.model_copy(update={"content": cleaned_content, "tool_calls": []})))
-        elif m.type == "tool":
-            out.append(cast(ToolMessage, m))
-
-    out = [m for m in out if not (isinstance(m, ToolMessage) and m.name == "note_columns")]
-
-    for i, m in reversed(list(enumerate(out[:]))):
-        if not isinstance(m, ToolMessage):
-            continue
-        if not TEMP_WARNING_CHECK(m):
-            continue
-
-        out.pop(i)
-        out.pop(i - 1)
-
-    return out
-
-
-class LinkingTrace(BaseModel):
-    question_id: str
-    composition_step: str
-    messages: list[AnyMessage]
-    finished: bool
-    seen_columns: set[tuple[str, str]]
-    saved_columns: list[str]
-    queries_executed: list[dict[str, Any]]
-
-    @property
-    def final_reasoning(self) -> str:
-        """Extracts the final <reasoning> block just before the tool call."""
-        for m in reversed(self.messages):
-            if m.type == "ai" and m.text:
-                text = m.text
-                if "<reasoning>" in text:
-                    match = re.search(r"<reasoning>(.*?)</reasoning>", text, re.DOTALL | re.IGNORECASE)
-                    return match.group(1).strip() if match else text
-                return text
-        return ""
-
-
-def process_trace(state: SchemaLinkingState) -> LinkingTrace:
-    return LinkingTrace(
-        question_id=str(state["example"].question_id),
-        composition_step=state["query_plan"].steps[state["current_step"]].name,
-        messages=cleanup_trace(state["messages"]),
-        finished=state["finished"],
-        seen_columns=state["seen_columns"],
-        saved_columns=state["saved_columns"],
-        queries_executed=state["queries_executed"],
-    )
-
-
-TEMP_WARNING_PREFIX = "__warning__"
-
-
-def TEMP_WARNING_MAKE(s: str) -> str:
-    return f"{TEMP_WARNING_PREFIX}{s}"
-
-
-def TEMP_WARNING_CHECK(msg: AnyMessage) -> bool:
-    return (msg.name or "").startswith(TEMP_WARNING_PREFIX)
-
-
-class LiveCleanupMiddleware(AgentMiddleware[SchemaLinkingState]):
-    @override
-    async def abefore_model(self, state: SchemaLinkingState, runtime: Runtime) -> dict[str, Any] | None:
-        def _strip_warnings() -> dict[str, Any]:
-            remove_ids = set[str]()
-            messages_copy = state["messages"][:]
-            prefill_messages = ((i, message) for i, message in enumerate(messages_copy) if TEMP_WARNING_CHECK(message))
-
-            for idx, prefill_msg in prefill_messages:
-                bad_message_id = messages_copy[idx - 1].id
-                prefill_msg_id = prefill_msg.id
-
-                # only clean up after the agent follows the prefill instructions
-                if len(messages_copy) > idx + 1:
-                    continue
-
-                assert bad_message_id is not None and prefill_msg_id is not None
-                remove_ids.update({bad_message_id, prefill_msg_id})
-
-            return {"messages": [RemoveMessage(id=msg_id) for msg_id in remove_ids]}
-
-        def _fix_bad_format() -> dict[str, Any]:
-            last_ai_message = state["messages"][-1]
-            if last_ai_message.type != "ai":
-                return {}
-
-            if last_ai_message.response_metadata.get("finish_reason") != "stop":
-                return {}
-
-            updated_ai_message = last_ai_message.model_copy(update={"tool_calls": []})
-
-            return {
-                "messages": [
-                    updated_ai_message,
-                    SystemMessage(
-                        content=(
-                            "Error: Your last message was not properly formatted. Please ensure your both internal "
-                            "thinking tags are properly closed (<think>...</think>), as well as reasoning tags "
-                            "(<reasoning>...</reasoning>). Furthermore, tool calls (<tool_call>...</tool_call>) "
-                            "must not be contained inside reasoning tags. Please fix the formatting."
-                        ),
-                        name=TEMP_WARNING_MAKE("bad_format"),
-                    ),
-                ]
-            }
-
-        return _fix_bad_format() or _strip_warnings()
-
-    @override
-    async def aafter_model(self, state: SchemaLinkingState, runtime: Runtime) -> dict[str, Any] | None:
-        def _fix_prefill() -> dict[str, Any]:
-            query_plan = state["query_plan"]
-            if len(query_plan.steps) <= 1:
-                return {}
-
-            if len(state["messages"]) != 2:
-                return {}
-
-            ai_message = state["messages"][-1]
-
-            step = query_plan.steps[state["current_step"]]
-            plan_prose = query_plan.fixed_prose
-            prefill_check = f"<reasoning>\n{plan_prose}"
-
-            if not ai_message.text.strip().startswith(prefill_check.strip()):
-                prefill_content = (
-                    f"<reasoning>\n{plan_prose}\n\n{step.step_initial_thought}\n[continued reasoning]\n</reasoning>"
-                )
-                warning_message = SystemMessage(
-                    content=(
-                        f"Error: You did not follow the system instructions in your last message. "
-                        f"To fix this, as prescribed, repeat at the start of your next message EXACTLY:\n"
-                        f"```\n{prefill_content}\n```\n"
-                    ),
-                    name=TEMP_WARNING_MAKE("prefill"),
-                )
-                ai_message = ai_message.model_copy(update={"tool_calls": []})  # strip tool_calls
-                # breakpoint()
-                return {"messages": [ai_message, warning_message]}
-
-            return {}
-
-        return _fix_prefill()
 
 
 def create_sql_agent(config: Config) -> AgentT:
@@ -591,9 +411,10 @@ def create_sql_agent(config: Config) -> AgentT:
             model=llm,
             tools=config.tools.get_tools(),
             state_schema=SchemaLinkingState,
+            context_schema=MiddlewareContext,
             middleware=[  # pyright: ignore[reportArgumentType]
                 system_prompt_middleware,
-                LiveCleanupMiddleware(),
+                LiveCleanupMiddleware[SchemaLinkingState](),
                 SqlFixMiddleware[SchemaLinkingState](
                     db_env=config.db_env, qualify_columns=False, rules=optimize_sql.FALLBACK_STYLE_OPTIMIZER_RULES
                 ),
@@ -606,20 +427,27 @@ async def run_schema_linking(
     agent: AgentT,
     example: models.ExampleEntry,
     query_plan: QueryPlan,
+    current_step: int | None = None,
+    summary: ResultsSummary | None = None,
     *,
     config: Config,
-):
+) -> StepResult:
     db_meta = config.db_env.get_db_info(example.db_id)
     sql = example.current_sql.sql
     assert sql is not None
     # query_plan = build_query_plan(ex=example, meta=db_meta, generate_thoughts=True)
+
+    if current_step is None and summary and summary.per_step_submitted_sqls:
+        current_step = len(summary.per_step_submitted_sqls) - 1
+    else:
+        current_step = current_step or 0
 
     state = SchemaLinkingState(
         example=example,
         messages=[],
         db_info=db_meta,
         query_plan=query_plan,
-        current_step=0,
+        current_step=current_step,
         with_hint=False,
         saved_columns=[],
         seen_columns=set(),
@@ -627,7 +455,32 @@ async def run_schema_linking(
         queries_executed=[],
         finished=False,
         last_sql_result=None,
+        summary=summary,
     )
+
+    if len(query_plan.steps) > 1:
+        if current_step == 0:
+            step = query_plan.steps[state["current_step"]]
+            middleware_context = MiddlewareContext(
+                prefill_check=f"<reasoning>\n{query_plan.fixed_prose}",
+                prefill_content=(
+                    f"<reasoning>\n"
+                    f"{query_plan.fixed_prose}\n\n{step.step_initial_thought}\n[continued reasoning]\n"
+                    f"</reasoning>"
+                ),
+            )
+        else:
+            assert summary is not None and summary.last_sql_reasoning is not None
+            step = query_plan.steps[state["current_step"]]
+            middleware_context = MiddlewareContext(
+                prefill_check=f"<reasoning>\n{summary.last_sql_reasoning}",
+                prefill_content=(
+                    f"<reasoning>\n{summary.last_sql_reasoning}\n\n{step.step_initial_thought}\n"
+                    "[continued reasoning]\n</reasoning>"
+                ),
+            )
+    else:
+        middleware_context = MiddlewareContext()
 
     seeded_messages: list[AnyMessage] = [
         HumanMessage(id=uuid.uuid4().hex, content=format_example(config=config, state=state))
@@ -635,40 +488,6 @@ async def run_schema_linking(
 
     if len(query_plan.steps) > 1:
         pass
-        # ruff: disable[E501]
-
-        # step = query_plan.steps[0]
-        # plan_prose = query_plan.fixed_prose
-        # prefill_check = f"<reasoning>\n{plan_prose}"
-        # prefill_content = f"<reasoning>\n{plan_prose}\n\n{step.step_initial_thought}"
-        # seeded_messages.append(AIMessage(content=prefill_content + "\n</reasoning>"))
-        # seeded_messages.append(
-        #     SystemMessage(
-        #         id=uuid.uuid4().hex,
-        #         content=(
-        #             f"You did not call a tool in your last message. Repeat the plan when your fix the message. "
-        #             f"To fix this, start your next message with EXACTLY:\n```\n{prefill_content}\n[continued reasoning]\n```\n"
-        #             # f"You did not call a tool in your last message. **Seamlessly** resume your reasoning and call a tool in your next message."
-        #             # f"To fix this, start (only) your next message with EXACTLY:\n```\n{prefill_content}\n[continued reasoning]\n```\n"
-        #         ),
-        #         name="prefill_warning",
-        #     )
-        # )
-
-        # PREFILL DOES NOT WORK FOR WHATEVER REASON
-        # prefill_test = openrouter.chat.send(
-        #     model="qwen/qwen3.5-397b-a17b",
-
-        #     reasoning={"effort": "none"},
-        #     messages=[
-        #         {"role": "system", "content": create_system_prompt(state)},
-        #         {"role": "user", "content": state["messages"][0].text},
-        #         {"role": "assistant", "content": f"<reasoning>\n{plan_prose}\n\n{step.step_initial_thought}"},
-        #     ],
-        # )
-        # breakpoint()
-
-        # ruff: enable[E501]
 
     state["messages"].extend(seeded_messages)
 
@@ -679,8 +498,9 @@ async def run_schema_linking(
 
     finished = False
     while not finished:
-        print("last message before loop restart", current_state["messages"][-1].content)
-        async for chunk_type, chunk in agent.astream(current_state, stream_mode=["updates", "values"]):
+        async for chunk_type, chunk in agent.astream(
+            current_state, context=middleware_context, stream_mode=["updates", "values"]
+        ):
             if chunk_type == "values":
                 current_state = cast(SchemaLinkingState, chunk)
                 continue
@@ -710,8 +530,8 @@ async def run_schema_linking(
                     # break out next iteration to update current state
                     finished = True
 
-    missing, extra = query_plan.steps[0].required_columns.compare(current_state["saved_columns"])
-    print("required", query_plan.steps[0].required_columns)
+    missing, extra = query_plan.steps[current_step].required_columns.compare(current_state["saved_columns"])
+    print("required", query_plan.steps[current_step].required_columns)
     print("saved", current_state["saved_columns"])
     print("missing columns", missing)
     print("extra columns", extra)
@@ -719,27 +539,47 @@ async def run_schema_linking(
     print("seen columns", current_state["seen_columns"])
     print("queries executed", current_state["queries_executed"])
 
-    processed = process_trace(current_state)
-    with open("schema_linking_trace.json", "w") as f:
-        f.write(processed.model_dump_json(indent=2))
+    for saved_col in current_state["saved_columns"]:
+        if saved_col not in {col for col, _ in current_state["seen_columns"]}:
+            print(f"WARNING: saved column {saved_col} was never explored via search or get_column_info")
+            current_state["seen_columns"].add(
+                (saved_col, f"- {saved_col} <unexplored>")
+            )  # prevent key errors in subsequent steps
 
-    orig_represent_str = yaml.SafeDumper.represent_str
+    linking_trace = LinkingTrace(
+        question_id=str(current_state["example"].question_id),
+        composition_step=current_state["query_plan"].steps[current_state["current_step"]].name,
+        messages=cleanup_trace(current_state["messages"]),
+        finished=current_state["finished"],
+        seen_columns=current_state["seen_columns"],
+        saved_columns=current_state["saved_columns"],
+        queries_executed=current_state["queries_executed"],
+    )
 
-    def repr_str(dumper: yaml.SafeDumper, data: str):
-        if "\n" in data:
-            return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
-        return orig_represent_str(dumper, data)
+    step_result = StepResult(step_idx=current_step, linking_trace=linking_trace)
 
-    yaml.add_representer(str, repr_str, Dumper=yaml.SafeDumper)
-    with open("schema_linking_trace.yaml", "w") as f:
-        f.write(yaml.safe_dump(processed.model_dump(), sort_keys=False, width=1000))
+    return step_result
 
 
-if __name__ == "__main__":
-    import asyncio
-    import random  # noqa: F401  # pyright: ignore[reportUnusedImport]
+def main():
+    import argparse
 
-    from sqlslm.bird import paths
+    parser = argparse.ArgumentParser(description="Run Schema Linking Agent")
+    parser.add_argument(
+        "--question_id",
+        "-q",
+        type=str,
+        help="Specific question ID to run (e.g., 'bird-train-merged/1910'). If omitted, a random one is chosen.",
+        default=None,
+    )
+    parser.add_argument(
+        "--step",
+        "-s",
+        type=int,
+        help="Specific step index to start from (0-based). If omitted, starts from the most recent.",
+        default=None,
+    )
+    args = parser.parse_args()
 
     db_env = DbEnvironment(db_metadata.load_or_create_db_metadata(datasets.BIRD_DB_TRAIN))
     search_env = SemanticSearchEnvironment()
@@ -762,30 +602,66 @@ if __name__ == "__main__":
         search_env=search_env,
     )
     agent = create_sql_agent(config)
-    exs = [
-        ex
-        for line in paths.DEFAULT_MERGED_POLISHED_PATH.read_text().splitlines()
-        if "revisql" in (ex := models.ExampleEntry.model_validate_json(line)).original_question_id
-        if ex.current_sql.sql is not None
-        if "WITH " in ex.current_sql.sql
-    ]
-    exs_by_id = {ex.question_id: ex for ex in exs}
+
+    synthesis_dir = Path("./synthesis")
     query_plans = [
         QueryPlan.model_validate_json(line)
-        for line in Path("./synthesis/plans_merged_train-polished.jsonl").read_text().splitlines()
+        for line in (synthesis_dir / "plans_merged_train-polished-train.jsonl").read_text().splitlines()
     ]
     query_plans_by_id = {plan.question_id: plan for plan in query_plans}
-    ex = random.choice(exs)
-    # ex = exs_by_id["bird-train-merged/1910"]
-    # ex = exs_by_id["bird-train-merged/542"]
-    # ex = exs_by_id["bird-train-merged/2312"]
-    # ex = exs_by_id["bird-train-merged/2534"]
-    # ex = exs_by_id["bird-train-merged/257"]
-    # ex = exs_by_id["bird-train-merged/695"]
-    # ex = exs_by_id["bird-train-merged/3667"]
+    exs = [
+        ex
+        for line in paths.DEFAULT_MERGED_POLISHED_TRAIN_PATH.read_text().splitlines()
+        if "revisql" in (ex := models.ExampleEntry.model_validate_json(line)).original_question_id
+        if ex.current_sql.sql is not None
+        if ex.question_id in query_plans_by_id
+        # if "WITH " in ex.current_sql.sql
+    ]
+    exs_by_id = {ex.question_id: ex for ex in exs}
+
+    query_plans_by_id = {plan.question_id: plan for plan in query_plans}
+
+    ex = exs_by_id[args.question_id] if args.question_id else random.choice(exs)
+
     query_plan = query_plans_by_id[ex.question_id]
+
+    results_path = synthesis_dir / f"trace_{ex.question_id.replace('/', '_')}.json"
+    summary = None
+    step = args.step
+
+    if results_path.exists() and step != 0:
+        results = StepResults.model_validate_json(results_path.read_text())
+        summary = summarize_results(results, up_to=step - 1 if step is not None else None)
+        if step is None:
+            step = len(summary.per_step_submitted_sqls)
+        print(f"Found existing trace for {ex.question_id}. Proceeding from step {step}.")
+    else:
+        results = StepResults(question_id=ex.question_id, query_plan=query_plan, step_results=[])
+        print(f"No existing trace found. Starting new schema linking trace for {ex.question_id}.")
+
     print(f"Question id: {ex.question_id}")
     print(f"Question: {ex.question}")
     print(f"Gold SQL: {ex.current_sql.sql}")
     print(f"Evidence: {ex.evidence}")
-    asyncio.run(run_schema_linking(agent, ex, query_plan=query_plan, config=config))
+
+    new_result = asyncio.run(
+        run_schema_linking(
+            agent,
+            ex,
+            query_plan=query_plan,
+            current_step=step,
+            summary=summary,
+            config=config,
+        )
+    )
+
+    results.step_results.append(new_result)
+    results_path.write_text(results.model_dump_json())
+
+    with results_path.with_suffix(".yaml").open("w") as f:
+        yaml.safe_dump(results.model_dump(), f, sort_keys=False)
+        logger.info(f"Wrote results to {results_path} and {results_path.with_suffix('.yaml')}")
+
+
+if __name__ == "__main__":
+    main()
