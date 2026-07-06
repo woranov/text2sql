@@ -102,9 +102,12 @@ class QueryResultFailure(BaseModel):
     output_hash_ex: None = None
 
 
+type QueryResult = Annotated[QueryResultSuccess | QueryResultFailure, Field(discriminator="success")]
+
+
 class SqlWithResultInfo[R: str | None](BaseModel):
     sql: R
-    result: Annotated[QueryResultSuccess | QueryResultFailure, Field(discriminator="success")]
+    result: QueryResult
 
 
 class PipelineRevision(BaseModel):

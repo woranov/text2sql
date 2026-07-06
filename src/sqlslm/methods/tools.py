@@ -3,10 +3,12 @@ from __future__ import annotations
 import abc
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast, override
 
+import sqlglot
 from langchain.tools import BaseTool
 from langchain_core.tools import ArgsSchema, BaseToolkit
 from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -14,8 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 from sqlslm.methods import envs
 from sqlslm.methods.db_schema import canonicalize_identifier, get_detailed_column_info, quote_identifier
+from sqlslm.optimize_sql import DIALECT, get_used_columns
 
 from .state import CustomState
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
 
@@ -215,14 +220,33 @@ class RunSQLTool(AgentTool):
     async def _arun(self, sql: str, *, runtime: ToolRuntime) -> str:
         db_id = runtime.state["example"].db_id
 
-        callback_data: dict[str, Any] = {"sql": sql, "db_id": db_id, "results": None, "error": None, "total": -1}
+        callback_data: dict[str, Any] = {
+            "sql": sql,
+            "db_id": db_id,
+            "results": None,
+            "error": None,
+            "total": -1,
+            "used_columns": None,
+        }
 
         try:
             db_env = self.db_env
             if db_env is None:
                 raise RuntimeError("Database environment not available.")
 
+            db_meta = db_env.get_db_info(db_id)
             res = await db_env.execute_query_async(db_id=db_id, query=sql)
+            try:
+                expr = sqlglot.parse_one(sql, dialect=DIALECT)
+                used_cols = get_used_columns(
+                    expr, schema=db_meta.get_mapping_schema(DIALECT), exact_schema_map=db_meta.get_schema_case_mapping()
+                )
+                used_cols_fqns = [canonicalize_identifier(used_col) for used_col in used_cols]
+                callback_data["used_columns"] = used_cols_fqns
+            except Exception as e:
+                logger.warning(f"Failed to parse SQL and extract used columns: ({type(e)}) {e}")
+                pass
+
             total_rows = len(res)
             res_trunc = res[:10]
 
@@ -271,7 +295,7 @@ class SimpleTool:
 class AgentToolkit(BaseToolkit):
     def __init__(
         self,
-        tools: list[type[AgentTool] | BaseTool] | None = None,
+        tools: Sequence[type[AgentTool] | BaseTool] | None = None,
         *,
         db_env: envs.DbEnvironment | None = None,
         search_env: envs.SemanticSearchEnvironment | None = None,

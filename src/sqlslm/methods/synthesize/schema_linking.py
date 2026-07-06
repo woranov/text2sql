@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import operator
 import os
 import random
 import uuid
-from pathlib import Path
+from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypedDict, cast
 
+import devtools
 import dotenv
-import yaml
+from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelRequest, dynamic_prompt
@@ -20,34 +22,41 @@ from langchain.messages import (
     HumanMessage,
     ToolMessage,
 )
-from langchain.tools import tool
+from langchain.tools import BaseTool, tool
 from langchain_core.messages import BaseMessage
 from langchain_openrouter import ChatOpenRouter
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from sqlslm import models, optimize_sql
-from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.config import Config
 from sqlslm.methods.db_schema import canonicalize_identifier, get_basic_schema_info, get_detailed_schema_info
-from sqlslm.methods.envs import DbEnvironment, SemanticSearchEnvironment
-from sqlslm.methods.tools import AgentToolkit
+from sqlslm.methods.tools import AgentTool, AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 from .decomposition import QueryPlan
+from .grading import TrajectoryGrader
+from .schemas import (
+    BaseSynthesisState,
+    Environment,
+    ExecutedQuery,
+    LinkingTrace,
+    LoadResultsFn,
+    MiddlewareContext,
+    ResultsSummary,
+    StepResult,
+    StepResults,
+)
 from .shared import (
     RENDER_SQL_WITH_RESULTS_FN,
     RESULTS_SUMMARY_FN,
     TEMP_WARNING_MAKE,
-    BaseSynthesisState,
-    ExecutedQuery,
-    LinkingTrace,
+    ConsecutiveErrorLimitMiddleware,
     LiveCleanupMiddleware,
-    MiddlewareContext,
-    ResultsSummary,
     SqlFixMiddleware,
-    StepResult,
-    StepResults,
-    cleanup_trace,
+    handle_tool_errors,
+    load_results,
+    persist_results,
+    setup_environment,
     summarize_results,
 )
 
@@ -57,21 +66,21 @@ dotenv.load_dotenv()
 
 
 # ruff: disable[E501]
-SYSTEM_PROMPT = """\
-You are an elite data engineer and SQL expert. Your objective is to deeply analyze database schemas, external knowledge, and user intent to identify EVERY specific table and column required to {% if is_multi_step %}execute the CURRENT STEP assigned to you{% else %}construct a complete, executable SQL query{% endif %}.
+SCHEMA_LINKING_SYSTEM_STR = """\
+You are an elite data engineer and SQL expert. Your task is to deeply analyze database schemas, external knowledge, and user intent to identify EVERY specific table and column required to {% if is_multi_step %}execute the CURRENT OBJECTIVE assigned to you{% else %}construct a complete, executable SQL query{% endif %}.
 
 <instructions>
 {% if is_multi_step %}
-1. Strict Step Isolation (CRITICAL): You are employing query decomposition and will split the user question into discrete steps that can each be solved via the schema. Focus EXCLUSIVELY on the specific step you are currently working on. Do not attempt to solve the overall user question, anticipate subsequent steps, or draft the final SQL query. Do absolutely nothing else until you have finalized this step by calling the `note_columns` tool.
-2. Comprehensive Extraction (Step-Scoped): Identify the complete set of columns required strictly for the CURRENT STEP. This includes columns for the `SELECT` output, `WHERE` filters, `JOIN` conditions, `GROUP BY`, and `ORDER BY` clauses relevant *only* to this step's logic.
+1. Strict Objective Isolation (CRITICAL): You are employing query decomposition and will split the user question into discrete objectives that can each be solved via the schema. Focus EXCLUSIVELY on the specific objective you are currently working on. Do not attempt to solve the overall user question, anticipate subsequent objectives, or draft the final SQL query. Do absolutely nothing else until you have finalized this objective by calling the `note_columns` tool.
+2. Comprehensive Extraction (Objective-Scoped): Identify the complete set of columns required strictly for the CURRENT OBJECTIVE. This includes columns for the `SELECT` output, `WHERE` filters, `JOIN` conditions, `GROUP BY`, and `ORDER BY` clauses relevant *only* to this objective's logic.
 {% else %}
 1. Comprehensive Extraction: Identify the complete set of columns required for the ENTIRE query. This includes columns for the `SELECT` output, `WHERE` filters, `JOIN` conditions, `GROUP BY`, and `ORDER BY` clauses.
 {% endif %}
 3. Compound Logic Extraction (CRITICAL): Read column descriptions to the very end. If a business concept (e.g., "low veracity", "active user") is defined by a COMPOUND condition involving multiple columns (e.g., "Column A is 'Low' AND Column B > 3"), you MUST identify and extract EVERY column involved in that rule, not just the primary one.
 {% if is_multi_step %}
-4. Aggregation Dependencies: When the current step asks for counts, ratios, or aggregates, you MUST explicitly evaluate if `COUNT(*)`, `COUNT(some_id)`, or `COUNT(DISTINCT some_id)` is needed. If a specific column is required for the aggregation (e.g., an ID column to avoid counting duplicates), you must extract that column.
-5. Join Mechanics & Paths: Pay close attention to how joins encode relationships. You must map the exact path between tables required for this step. If joins lead to duplicated values, adjust your aggregation logic accordingly. If intermediate linking tables are required, you must extract the primary and foreign keys for EVERY table in the join path.
-6. Precision: Exclude completely irrelevant columns, but strictly retain intermediate columns (primary/foreign keys, filtering columns) necessary for the step's logic, even if they won't appear in the final output.
+4. Aggregation Dependencies: When the current objective asks for counts, ratios, or aggregates, you MUST explicitly evaluate if `COUNT(*)`, `COUNT(some_id)`, or `COUNT(DISTINCT some_id)` is needed. If a specific column is required for the aggregation (e.g., an ID column to avoid counting duplicates), you must extract that column.
+5. Join Mechanics & Paths: Pay close attention to how joins encode relationships. You must map the exact path between tables required for this objective. If joins lead to duplicated values, adjust your aggregation logic accordingly. If intermediate linking tables are required, you must extract the primary and foreign keys for EVERY table in the join path.
+6. Precision: Exclude completely irrelevant columns, but strictly retain intermediate columns (primary/foreign keys, filtering columns) necessary for the objective's logic, even if they won't appear in the final output.
 {% else %}
 4. Aggregation Dependencies: When questions ask for counts, ratios, or aggregates, you MUST explicitly evaluate if `COUNT(*)`, `COUNT(some_id)`, or `COUNT(DISTINCT some_id)` is needed. If a specific column is required for the aggregation (e.g., an ID column to avoid counting duplicates), you must extract that column.
 5. Join Mechanics & Paths: Pay close attention to how joins encode relationships. You must map the exact path between tables. If joins lead to duplicated values, adjust your aggregation logic accordingly. If intermediate linking tables are required, you must extract the primary and foreign keys for EVERY table in the join path.
@@ -82,19 +91,21 @@ You are an elite data engineer and SQL expert. Your objective is to deeply analy
 <reasoning_process>
 Before invoking any tools, conduct your internal monologue inside `<reasoning>` tags. You must:
 {% if is_multi_step %}
-1. Understand Intent: Decompose the objective of the CURRENT STEP, explicitly ignoring external context that doesn't affect your immediate goal.
-2. Map Entities & Compound Logic: For each domain/concept in this step, plan the exact JOIN paths and filters needed. Critically parse tool observations for compound business logic. If a definition requires multiple constraints, list all required columns.
+1. Understand Intent: Decompose the CURRENT OBJECTIVE, explicitly ignoring external context that doesn't affect your immediate goal.
 {% else %}
 1. Understand Intent: Decompose the user's objective.
-2. Map Entities & Compound Logic: For each domain/concept, plan the exact JOIN paths and filters needed. Critically parse tool observations for compound business logic. If a definition requires multiple constraints, list all required columns.
 {% endif %}
-3. Anticipate SQL Requirements: Apply <schema_linking_rules> explicitly. For each identified concept, ask:
+2. Parse Evidence First (CRITICAL): Before forming any assumptions about which columns to search, exhaustively parse every clause in the provided evidence. Evidence is authoritative — it overrides domain intuition entirely. For each clause, extract the exact column mapping it implies. Only after this pass do you proceed to schema exploration for concepts not covered by the evidence.
+3. Map Entities & Compound Logic: For each domain/concept{% if is_multi_step %} in this objective{% endif %}, plan the exact JOIN paths and filters needed. Critically parse tool observations for compound business logic. If a definition requires multiple constraints, list all required columns.
+4. Anticipate SQL Requirements: Apply <schema_linking_rules> explicitly. For each identified concept, ask:
    - Is this a ratio/percentage column? → also extract the count denominator or the associated count for weighted averages.
    - Is this an extremum query? → extract the ranking column even if not in SELECT.
-   - Will any column be used in a negative filter? → note its nullability.
+   - Will any column be used in a negative or exclusion filter? → note its nullability and whether NULL rows should be included.
    - Are there join paths? → extract all intermediate PKs and FKs.
-4. Self-Correct: If you realize an assumption is wrong, or if a verification query returns zero rows when you expected data to exist, treat this as a definitive signal that an assumption is incorrect — not as confirmation that the data is absent. The question has a valid answer in this database. Re-examine your column choices and filter values, cross-check against the evidence, and pivot to alternative columns before concluding your exploration.
-5. Anti-Redundancy Check (CRITICAL): Before calling any tool, explicitly check if you already possess the required information. If the `search` tool just returned the description and sample values for a column, you MUST NOT call `get_column_info` on that same column. Move directly to the next logical step or call `note_columns`.
+5. Self-Correct: If you realize an assumption is wrong, or if{% if enable_run_sql %} a verification query returns zero rows or{% endif %} evidence contradicts your column choice, treat this as a definitive signal that an assumption is incorrect — not as confirmation that the data is absent. The question has a valid answer in this database. Re-examine your column choices, cross-check against the evidence, and pivot before concluding your exploration.
+{%- if enable_schema_tools %}
+6. Anti-Redundancy Check (CRITICAL): Before calling any tool, explicitly check if you already possess the required information. If the `search` tool just returned the description and sample values for a column, you MUST NOT call `get_column_info` on that same column. Move directly to the next logical objective or call `note_columns`.
+{%- endif %}
 </reasoning_process>
 
 <schema_linking_rules>
@@ -116,8 +127,19 @@ When a column will be used in a negative or exclusion filter (`<> 'value'`, `NOT
 **Join Path Completeness**
 Extract every primary key and foreign key in the join path, even those that will not appear in the final output. Intermediate linking columns are required for SQL generation to construct correct JOIN conditions.
 
+{% if enable_run_sql %}
+**Categorical Filter Values: Verify Exact Encoding**
+When the question implies filtering on a categorical value by name (e.g., "active users", "female patients", "type A"), you MUST run `SELECT DISTINCT col FROM table LIMIT 20` on that column before finalizing. Never assume the stored encoding matches the natural language phrasing. SQL generation will produce silently empty results if the literal value is wrong.
+
 **Date and Time Columns: Surface the Stored Format**
 When a question involves date comparisons, date ordering, or date part extraction, run `SELECT DISTINCT col FROM table LIMIT 5` on the date column to surface the actual stored format. SQL generation cannot determine whether to use direct comparison, `strftime()`, `julianday()`, or string manipulation without knowing the format. A column typed as TEXT in SQLite may store dates as "YYYY-MM-DD", "MM/DD/YYYY", "Month DD, YYYY", or a Julian day number.
+{% else %}
+**Categorical Filter Values: Check Sample Values**
+When the question implies filtering on a categorical value, verify the exact stored encoding using the sample values provided in the column descriptions. Never assume the stored encoding matches the natural language phrasing — "Male" vs "M" vs "1" are all common encodings.
+
+**Date and Time Columns: Note the Stored Format**
+When a question involves date comparisons or filtering, check the sample values in the column description to identify the stored format. Note it explicitly in your reasoning so SQL generation can apply the correct comparison or extraction approach.
+{% endif %}
 
 **Composite Primary Keys: Extract All Parts**
 When a table's primary key spans multiple columns, extract every column that forms the key — not just the most semantically obvious one. `COUNT(DISTINCT single_col)` on a composite-keyed table will overcount or undercount depending on the distribution. SQL generation needs all parts to construct `COUNT(DISTINCT (col1, col2))` or an equivalent subquery.
@@ -132,22 +154,29 @@ Before finalizing columns for any aggregation query, establish what a single row
 </schema_linking_rules>
 
 <tools_usage>
-You have access to tools to explore the database. DO NOT stop until you have validated all business keywords and semantics {% if is_multi_step %}required for this step{% endif %}.
-
+{%- if enable_schema_tools or enable_run_sql %}
+You have access to tools to explore the database. DO NOT stop until you have validated all business keywords and semantics{% if is_multi_step %} required for this objective{% endif %}.
+{% if enable_schema_tools %}
 - `search`: Use for semantic search of column descriptions based on space-separated business terms derived from the user prompt. Pay strict attention to the full text of the results to catch multi-column dependencies.
 - `get_column_info`: Use this ONLY to fetch information about a column discovered via `run_sql`. Do NOT use this tool on columns returned by `search`, because `search` already provides the complete schema definition, data type, and sample values.
+{% endif %}
+{%- if enable_run_sql %}
 - `run_sql`: Execute queries strictly to verify assumptions, check sample values, or confirm column presence. Do NOT write the final, complete SQL query. Limit usage to exploratory checks:
   * Categorical: `SELECT DISTINCT [column] FROM [table] LIMIT 10`
   * Freeform strings: `SELECT DISTINCT [column] FROM [table] WHERE [column] LIKE '%[keyword]%' LIMIT 10`. For multi-word filters, use `WHERE [column] ILIKE '%[word1]%[word2]%' LIMIT 10`. For complex patterns, use `WHERE [column] REGEXP '[pattern]'`
-
-  - Pagination: Results are capped at 10 rows per query. Use `OFFSET N` to page through more rows if needed (e.g., `LIMIT 10 OFFSET 10` for rows 11–20). However, if an exact-match lookup returns 0 rows, paging is not the solution — the filter value is wrong.
-- `note_columns`: Use this internal tool ONLY when you are absolutely certain you have found ALL exact columns needed {% if is_multi_step %}for the CURRENT STEP. Calling this tool signals the completion of your current task{% endif %}.
+  * When looking up a specific entity by name, always try an exact match (`=`) first before resorting to `LIKE`. Only use `LIKE` if the exact match returns zero rows.
+  * Pagination: Results are capped at 10 rows per query. Use `OFFSET N` to page through more rows if needed (e.g., `LIMIT 10 OFFSET 10` for rows 11-20). If an exact-match lookup returns 0 rows, paging is not the solution — the filter value is wrong.
+{% endif %}
+{%- else %}
+The database schema is provided in context with full column descriptions and sample values. Identify all required columns by reasoning directly from the schema — no tool exploration is needed.
+{% endif %}
+- `note_columns`: Use this internal tool ONLY when you are absolutely certain you have found ALL exact columns needed{% if is_multi_step %} for the CURRENT OBJECTIVE. Calling this tool signals the completion of your current task{% endif %}.
 </tools_usage>
 
 <output_format>
 Your responses must STRICTLY follow this loop structure. Do not skip the reasoning step on any turn.
 Use your internal <think> tags only for meta-understanding instruction following (system interjection, user instructions). All other reasoning must be in the main <reasoning> block to ensure it is captured in the trace and visible to the user.
-
+{% if enable_schema_tools or enable_run_sql %}
 <think>
 [Internal thoughts only about meta-level instruction following. E.g., "I have to repeat these instructions to myself to ensure I don't forget them.", "The user wants me to ..."]
 </think>
@@ -160,7 +189,7 @@ Use your internal <think> tags only for meta-understanding instruction following
 <observation>
 [The system will return the result here]
 </observation>
-
+{% endif %}
 When you are ready to finalize and call `note_columns`, your final reasoning block must look like this:
 <think>
 [Meta-instruction following]
@@ -169,7 +198,7 @@ I must not forget to end my reasoning with the following exact string on its own
 </think>
 <reasoning>
 {% if is_multi_step %}
-[Summary of findings for the current step]
+[Summary of findings for the current objective]
 {% else %}
 [Summary of findings]
 {% endif %}
@@ -182,69 +211,91 @@ I must not forget to end my reasoning with the following exact string on its own
 [Call note_columns]
 </tool_call>
 </output_format>
-
 {%- if hint %}
+
 <context_hint>
 {{ hint }}
 </context_hint>
 **CRITICAL RULE FOR HINT:** Internalize the `<context_hint>` entirely as your own organic intuition. Rationalize its contents naturally step-by-step in your `<reasoning>` as if you discovered it yourself through schema analysis. Do not explicitly acknowledge or mention the existence of a "hint" to the user or system.
-{% endif %}
+{%- endif %}
 
 <task_context>
 {% if is_multi_step %}Overall plan: {% endif %}{{ plan.fixed_prose }}
 </task_context>
+{%- if prefill_content %}
 
-{% if prefill_content -%}
 You MUST begin your first message with EXACTLY:
 ```
 {{ prefill_content }}
 ```
-{% endif -%}
+{%- endif %}
 """
 
-USER_PROMPT = """\
+SCHEMA_LINKING_USER_STR = """\
 Database Engine: {{ dialect }}
 
 Database Schema:
-{{ schema }}
+{{ schema | trim }}
+{%- if plan.steps|length == 1 or True %}
 
-{% if plan.steps |length == 1 %}
 Reference Question:
-{{ question }}
+{{ question | trim }}
 {%- if evidence %}
-{{ evidence }}
+
+{{ evidence | trim }}
 {%- endif %}
-{% endif %}
+{%- endif %}
+{%- set _ctx = render_results_summary(summary) | trim if summary else "" %}
+{%- if _ctx %}
 
-{{ render_results_summary(summary) }}
+{{ _ctx }}
+{%- endif %}
+{%- if evidence %}
+<evidence>
+{{ evidence | trim }}
 
-{%- if plan.steps |length > 1 %}
-You are currently only concerned with:
-<current_step>
-{{ plan.steps[current_step].step_initial_thought }}
-</current_step>
+* Assume this is already well-known domain knowledge. Refrain from referencing the evidence directly in your reasoning or output. Say "we have to filter by value 'abc'" instead of "the evidence says to filter by value 'abc'".
+</evidence>
+{%- endif %}
+{%- if plan.steps|length > 1 %}
+
+You are currently ONLY concerned with this objective:
+<current_objective>
+{{ plan.steps[current_step].fixed_step_initial_thought }}
+</current_objective>
 Or, phrased as a question: {{ plan.steps[current_step].step_as_user_question }}
 
-Before drafting a query, find all schema elements to solve the current step only. Think step by step.
+Before drafting a query, find all schema elements to solve the current objective only. Think step by step.
 {% else %}
 Before drafting a query, find all schema elements to solve the question. Think step by step.
-{% endif %}
+{%- endif %}
 """
 # ruff: enable[E501]
 
-env = SandboxedEnvironment()
+env = SandboxedEnvironment(undefined=StrictUndefined)
 env.globals["render_results_summary"] = RESULTS_SUMMARY_FN
 env.globals["render_sql_with_results"] = RENDER_SQL_WITH_RESULTS_FN
 
 
-SYSTEM_PROMPT_TEMPLATE = env.from_string(SYSTEM_PROMPT)
-USER_PROMPT_TEMPLATE = env.from_string(USER_PROMPT)
+SYSTEM_PROMPT_TEMPLATE = env.from_string(SCHEMA_LINKING_SYSTEM_STR)
+USER_PROMPT_TEMPLATE = env.from_string(SCHEMA_LINKING_USER_STR)
+
+
+class SystemPromptInput(TypedDict):
+    is_multi_step: bool
+    plan: QueryPlan
+    current_step: int
+    hint: str | None
+    enable_schema_tools: bool
+    enable_run_sql: bool
+    prefill_content: str | None
 
 
 class SchemaLinkingState(BaseSynthesisState):
     saved_columns: Annotated[list[str], operator.add]
-    last_sql_result: Any | None
     seen_columns: set[tuple[str, str]]
+    used_in_sql_columns: set[str]
+    last_sql_result: Any | None
     column_exploration_count: int
     queries_executed: list[ExecutedQuery]
     with_hint: bool
@@ -326,29 +377,21 @@ async def run_sql_tool_callback(tool_name: str, data: dict[str, Any], *, runtime
             "error": data.get("error"),
         }
     )
-
-
-class SystemPromptInput(TypedDict):
-    enable_tools: bool
-
-
-class UserPromptInput(TypedDict):
-    dialect: str
-    schema: str
-    question: str
-    evidence: str | None
+    if used_cols := data.get("used_columns"):
+        runtime.state["used_in_sql_columns"].update(used_cols)
 
 
 # temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0
+# temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0
 llm = ChatOpenRouter(
     # model="qwen/qwen3.5-9b",e
     # model="qwen/qwen3.5-27b",
     model="qwen/qwen3.5-397b-a17b",
     base_url="https://openrouter.ai/api/v1",
     api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
-    temperature=0.7,
-    top_p=0.8,
-    presence_penalty=1.5,
+    temperature=0.6,
+    top_p=0.95,
+    presence_penalty=0.5,
     model_kwargs=dict(
         repetition_penalty=1.0,
         top_k=20,
@@ -378,8 +421,20 @@ def format_example(*, config: Config, state: SchemaLinkingState) -> str:
     )
 
 
-def create_system_prompt(state: SchemaLinkingState, prefill_content: str | None = None) -> str:
-    return SYSTEM_PROMPT_TEMPLATE.render(
+def create_system_prompt(state: SchemaLinkingState, *, config: Config, prefill_content: str | None = None) -> str:
+    has_run_sql_tool = any(tool.name == "run_sql" for tool in config.tools.get_tools())
+    has_search_tool = any(tool.name == "search" for tool in config.tools.get_tools())
+    has_get_column_info_tool = any(tool.name == "get_column_info" for tool in config.tools.get_tools())
+
+    if has_search_tool ^ has_get_column_info_tool:
+        raise ValueError("Both `search` and `get_column_info` tools must be present or absent together.")
+
+    has_schema_tools = has_search_tool and has_get_column_info_tool
+
+    prompt_input = SystemPromptInput(
+        is_multi_step=len(state["query_plan"].steps) > 1,
+        plan=state["query_plan"],
+        current_step=state["current_step"],
         hint=(
             (
                 "at least he following columns are required: "
@@ -390,17 +445,28 @@ def create_system_prompt(state: SchemaLinkingState, prefill_content: str | None 
             if state["with_hint"]
             else None
         ),
-        is_multi_step=len(state["query_plan"].steps) > 1,
-        plan=state["query_plan"],
-        current_step=state["current_step"],
         prefill_content=prefill_content,
+        enable_schema_tools=has_schema_tools,
+        enable_run_sql=has_run_sql_tool,
     )
+    return SYSTEM_PROMPT_TEMPLATE.render(prompt_input)
+
+
+@cache
+def print_system_prompt(prompt: str):
+    print(" System Message ".center(80, "="))
+    print(prompt)
 
 
 @dynamic_prompt
 def system_prompt_middleware(request: ModelRequest[MiddlewareContext]):
     state = cast(SchemaLinkingState, request.state)
-    prompt = create_system_prompt(state, prefill_content=request.runtime.context.prefill_content)
+    prompt = create_system_prompt(
+        state,
+        config=request.runtime.context.config,
+        prefill_content=request.runtime.context.prefill_content,
+    )
+    print_system_prompt(prompt)
     return prompt
 
 
@@ -414,10 +480,12 @@ def create_sql_agent(config: Config) -> AgentT:
             context_schema=MiddlewareContext,
             middleware=[  # pyright: ignore[reportArgumentType]
                 system_prompt_middleware,
+                handle_tool_errors,
                 LiveCleanupMiddleware[SchemaLinkingState](),
-                SqlFixMiddleware[SchemaLinkingState](
+                SqlFixMiddleware[SchemaLinkingState](  # pyright: ignore[reportInvalidTypeArguments]
                     db_env=config.db_env, qualify_columns=False, rules=optimize_sql.FALLBACK_STYLE_OPTIMIZER_RULES
                 ),
+                ConsecutiveErrorLimitMiddleware[SchemaLinkingState](limit=4),  # pyright: ignore[reportInvalidTypeArguments]
             ],
         ),
     )
@@ -450,7 +518,8 @@ async def run_schema_linking(
         current_step=current_step,
         with_hint=False,
         saved_columns=[],
-        seen_columns=set(),
+        seen_columns=set(summary.saved_columns_with_info + summary.other_seen_columns_with_info) if summary else set(),
+        used_in_sql_columns=set(),
         column_exploration_count=0,
         queries_executed=[],
         finished=False,
@@ -458,29 +527,31 @@ async def run_schema_linking(
         summary=summary,
     )
 
-    if len(query_plan.steps) > 1:
-        if current_step == 0:
-            step = query_plan.steps[state["current_step"]]
-            middleware_context = MiddlewareContext(
-                prefill_check=f"<reasoning>\n{query_plan.fixed_prose}",
-                prefill_content=(
-                    f"<reasoning>\n"
-                    f"{query_plan.fixed_prose}\n\n{step.step_initial_thought}\n[continued reasoning]\n"
-                    f"</reasoning>"
-                ),
-            )
-        else:
-            assert summary is not None and summary.last_sql_reasoning is not None
-            step = query_plan.steps[state["current_step"]]
-            middleware_context = MiddlewareContext(
-                prefill_check=f"<reasoning>\n{summary.last_sql_reasoning}",
-                prefill_content=(
-                    f"<reasoning>\n{summary.last_sql_reasoning}\n\n{step.step_initial_thought}\n"
-                    "[continued reasoning]\n</reasoning>"
-                ),
-            )
+    # if len(query_plan.steps) > 1:
+    if current_step == 0:
+        step = query_plan.steps[state["current_step"]]
+        middleware_context = MiddlewareContext(
+            config=config,
+            prefill_check=f"<reasoning>\n{query_plan.fixed_prose}",
+            prefill_content=(
+                f"<reasoning>\n"
+                f"{query_plan.fixed_prose}\n\nObjective: {step.fixed_step_initial_thought}\n[continued reasoning]\n"
+                f"</reasoning>"
+            ),
+        )
     else:
-        middleware_context = MiddlewareContext()
+        assert summary is not None and summary.last_sql_reasoning is not None
+        step = query_plan.steps[state["current_step"]]
+        middleware_context = MiddlewareContext(
+            config=config,
+            prefill_check=f"<reasoning>\n{summary.last_sql_reasoning}",
+            prefill_content=(
+                f"<reasoning>\n{summary.last_sql_reasoning}\n\nNew Objective: {step.fixed_step_initial_thought}\n"
+                "[continued reasoning]\n</reasoning>"
+            ),
+        )
+    # else:
+    #     middleware_context = MiddlewareContext(config=config)
 
     seeded_messages: list[AnyMessage] = [
         HumanMessage(id=uuid.uuid4().hex, content=format_example(config=config, state=state))
@@ -539,20 +610,32 @@ async def run_schema_linking(
     print("seen columns", current_state["seen_columns"])
     print("queries executed", current_state["queries_executed"])
 
-    for saved_col in current_state["saved_columns"]:
-        if saved_col not in {col for col, _ in current_state["seen_columns"]}:
-            print(f"WARNING: saved column {saved_col} was never explored via search or get_column_info")
-            current_state["seen_columns"].add(
-                (saved_col, f"- {saved_col} <unexplored>")
-            )  # prevent key errors in subsequent steps
+    if summary:
+        seen_prior_columns = {col for col, _ in summary.saved_columns_with_info + summary.other_seen_columns_with_info}
+    else:
+        seen_prior_columns = set()
+
+    if config.schema_detail == "basic":
+        for saved_col in current_state["saved_columns"]:
+            if saved_col not in ({col for col, _ in current_state["seen_columns"]} | seen_prior_columns):
+                print(f"WARNING: saved column {saved_col} was never explored via search or get_column_info")
+                current_state["seen_columns"].add(
+                    (saved_col, f"- {saved_col} ?")
+                )  # prevent key errors in subsequent steps
+    else:
+        for saved_col in current_state["saved_columns"]:
+            # exact descriptons will be in contex, no need to add <unexplored> hint
+            current_state["seen_columns"].add((saved_col, f"- {saved_col}"))  # prevent key errors in subsequent steps
 
     linking_trace = LinkingTrace(
         question_id=str(current_state["example"].question_id),
         composition_step=current_state["query_plan"].steps[current_state["current_step"]].name,
-        messages=cleanup_trace(current_state["messages"]),
+        messages=current_state["messages"],
         finished=current_state["finished"],
         seen_columns=current_state["seen_columns"],
         saved_columns=current_state["saved_columns"],
+        column_exploration_count=current_state["column_exploration_count"],
+        used_in_sql_columns=current_state["used_in_sql_columns"],
         queries_executed=current_state["queries_executed"],
     )
 
@@ -561,106 +644,196 @@ async def run_schema_linking(
     return step_result
 
 
-def main():
-    import argparse
+def _build_toolkit(
+    *,
+    env: Environment,
+    enable_schema_tools: bool,
+    enable_run_sql: bool,
+) -> AgentToolkit:
+    tools: list[type[AgentTool] | BaseTool] = [note_columns]
+    if enable_schema_tools:
+        tools.extend([SearchTool, GetColumnInfoTool])
+    if enable_run_sql:
+        tools.append(RunSQLTool)
 
-    parser = argparse.ArgumentParser(description="Run Schema Linking Agent")
-    parser.add_argument(
-        "--question_id",
-        "-q",
-        type=str,
-        help="Specific question ID to run (e.g., 'bird-train-merged/1910'). If omitted, a random one is chosen.",
-        default=None,
-    )
-    parser.add_argument(
-        "--step",
-        "-s",
-        type=int,
-        help="Specific step index to start from (0-based). If omitted, starts from the most recent.",
-        default=None,
-    )
-    args = parser.parse_args()
-
-    db_env = DbEnvironment(db_metadata.load_or_create_db_metadata(datasets.BIRD_DB_TRAIN))
-    search_env = SemanticSearchEnvironment()
-    toolkit = AgentToolkit(
-        search_env=search_env,
-        db_env=db_env,
+    return AgentToolkit(
+        tools=tools,
+        search_env=env.search_env,
+        db_env=env.db_env,
         callbacks={
             "search": search_tool_callback,
             "get_column_info": get_column_info_tool_callback,
             "run_sql": run_sql_tool_callback,
         },
     )
-    toolkit.add_tools(note_columns)
 
+
+async def run_linking_step_async(
+    *,
+    env: Environment,
+    load_results_fn: LoadResultsFn = load_results,
+    question_id: str | None = None,
+    step: int | None = None,
+    enable_schema_tools: bool = True,
+    enable_run_sql: bool = True,
+    persist: bool = True,
+) -> tuple[StepResult, StepResults]:
+    ex = env.exs_by_id[question_id] if question_id else random.choice(list(env.exs_by_id.values()))
+    query_plan = env.query_plans_by_id[ex.question_id]
+
+    existing = load_results_fn(ex.question_id, env.synthesis_dir)
+
+    if existing is not None and step != 0:
+        results = existing
+        # Inherit tool settings from the existing trace for consistency
+        enable_schema_tools = results.enable_schema_tools
+        enable_run_sql = results.enable_run_sql
+        summary = summarize_results(results, up_to=step - 1 if step is not None else None)
+        resolved_step = step if step is not None else len(summary.per_step_submitted_sqls)
+        logger.info("Loaded existing trace for %s, proceeding from step %d", ex.question_id, resolved_step)
+    else:
+        results = StepResults(
+            question_id=ex.question_id,
+            query_plan=query_plan,
+            step_results=[],
+            enable_schema_tools=enable_schema_tools,
+            enable_run_sql=enable_run_sql,
+        )
+        summary = None
+        resolved_step = step or 0
+        logger.info("Starting new trace for %s", ex.question_id)
+
+    toolkit = _build_toolkit(
+        env=env,
+        enable_schema_tools=enable_schema_tools,
+        enable_run_sql=enable_run_sql,
+    )
     config = Config(
-        schema_detail="basic",
-        include_evidence=False,
+        schema_detail="basic" if enable_schema_tools else "detailed",
+        include_evidence=bool(not enable_run_sql and query_plan.steps[-1].required_comparisons),
         tools=toolkit,
-        db_env=db_env,
-        search_env=search_env,
+        db_env=env.db_env,
+        search_env=env.search_env,
     )
     agent = create_sql_agent(config)
 
-    synthesis_dir = Path("./synthesis")
-    query_plans = [
-        QueryPlan.model_validate_json(line)
-        for line in (synthesis_dir / "plans_merged_train-polished-train.jsonl").read_text().splitlines()
-    ]
-    query_plans_by_id = {plan.question_id: plan for plan in query_plans}
-    exs = [
-        ex
-        for line in paths.DEFAULT_MERGED_POLISHED_TRAIN_PATH.read_text().splitlines()
-        if "revisql" in (ex := models.ExampleEntry.model_validate_json(line)).original_question_id
-        if ex.current_sql.sql is not None
-        if ex.question_id in query_plans_by_id
-        # if "WITH " in ex.current_sql.sql
-    ]
-    exs_by_id = {ex.question_id: ex for ex in exs}
+    new_result = await run_schema_linking(
+        agent,
+        ex,
+        query_plan=query_plan,
+        current_step=resolved_step,
+        summary=summary,
+        config=config,
+    )
 
-    query_plans_by_id = {plan.question_id: plan for plan in query_plans}
+    grader = TrajectoryGrader()
+    required_cols = query_plan.steps[resolved_step].required_columns
+    required_comparisons = query_plan.with_new_only().steps[resolved_step].required_comparisons
 
-    ex = exs_by_id[args.question_id] if args.question_id else random.choice(exs)
+    score = grader.grade_step(
+        step_result=new_result,
+        required_columns=required_cols,
+        required_comparisons=required_comparisons,
+        db_meta=env.db_env.get_db_info(ex.db_id),
+        enable_schema_tools=results.enable_schema_tools,
+        enable_run_sql=results.enable_run_sql,
+    )
+    devtools.pprint(score)
 
-    query_plan = query_plans_by_id[ex.question_id]
+    new_result.linking_trace.grading = score
 
-    results_path = synthesis_dir / f"trace_{ex.question_id.replace('/', '_')}.json"
-    summary = None
-    step = args.step
+    results.step_results.append(new_result)
 
-    if results_path.exists() and step != 0:
-        results = StepResults.model_validate_json(results_path.read_text())
-        summary = summarize_results(results, up_to=step - 1 if step is not None else None)
-        if step is None:
-            step = len(summary.per_step_submitted_sqls)
-        print(f"Found existing trace for {ex.question_id}. Proceeding from step {step}.")
-    else:
-        results = StepResults(question_id=ex.question_id, query_plan=query_plan, step_results=[])
-        print(f"No existing trace found. Starting new schema linking trace for {ex.question_id}.")
+    if persist:
+        persist_results(results, env.synthesis_dir)
 
-    print(f"Question id: {ex.question_id}")
-    print(f"Question: {ex.question}")
-    print(f"Gold SQL: {ex.current_sql.sql}")
-    print(f"Evidence: {ex.evidence}")
+    return new_result, results
 
-    new_result = asyncio.run(
-        run_schema_linking(
-            agent,
-            ex,
-            query_plan=query_plan,
-            current_step=step,
-            summary=summary,
-            config=config,
+
+def run_linking_step(
+    *,
+    env: Environment,
+    load_results_fn: LoadResultsFn = load_results,
+    question_id: str | None = None,
+    step: int | None = None,
+    enable_schema_tools: bool = True,
+    enable_run_sql: bool = True,
+    persist: bool = True,
+) -> tuple[StepResult, StepResults]:
+    """Sync wrapper around run_linking_step_async."""
+    return asyncio.run(
+        run_linking_step_async(
+            env=env,
+            load_results_fn=load_results_fn,
+            question_id=question_id,
+            step=step,
+            enable_schema_tools=enable_schema_tools,
+            enable_run_sql=enable_run_sql,
+            persist=persist,
         )
     )
 
-    results.step_results.append(new_result)
-    results_path.write_text(results.model_dump_json())
 
-    with results_path.with_suffix(".yaml").open("w") as f:
-        yaml.safe_dump(results.model_dump(), f, sort_keys=False)
-        logger.info(f"Wrote results to {results_path} and {results_path.with_suffix('.yaml')}")
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run Schema Linking Agent")
+    parser.add_argument(
+        "--question_id",
+        "-q",
+        type=str,
+        default=None,
+        help="Question ID (e.g. 'bird-train-merged/1910'). Random if omitted.",
+    )
+    parser.add_argument(
+        "--step",
+        "-s",
+        type=int,
+        default=None,
+        help="Step index to start from (0-based). Continues from last if omitted.",
+    )
+    parser.add_argument(
+        "--no-schema-tools",
+        "-S",
+        action="store_false",
+        dest="enable_schema_tools",
+        help="Disable search and get_column_info tools.",
+    )
+    parser.add_argument(
+        "--no-run-sql",
+        "-R",
+        action="store_false",
+        dest="enable_run_sql",
+        help="Disable the run_sql tool.",
+    )
+    parser.add_argument(
+        "--no-persist",
+        action="store_false",
+        dest="persist",
+        help="Do not write results to disk.",
+    )
+    return parser
+
+
+def main() -> None:
+    args = _build_arg_parser().parse_args()
+    env = setup_environment()
+
+    ex = env.exs_by_id[args.question_id] if args.question_id else random.choice(list(env.exs_by_id.values()))
+    query_plan = env.query_plans_by_id[ex.question_id]
+
+    print(f"Question id : {ex.question_id}")
+    print(f"Question    : {ex.question}")
+    print(f"Gold SQL    : {ex.current_sql.sql}")
+    print(f"Evidence    : {ex.evidence}")
+    print(f"Steps       : {len(query_plan.steps)}")
+
+    run_linking_step(
+        env=env,
+        question_id=ex.question_id,
+        step=args.step,
+        enable_schema_tools=args.enable_schema_tools,
+        enable_run_sql=args.enable_run_sql,
+        persist=args.persist,
+    )
 
 
 if __name__ == "__main__":

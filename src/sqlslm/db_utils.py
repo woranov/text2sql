@@ -3,11 +3,14 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Any
 
 from sqlslm.models import QueryResultFailure, QueryResultSuccess, SqlWithResultInfo
 
+EMPTY_RESULT_HASH = hashlib.md5(b"[]").hexdigest()
 
-def query_output_hash(output: list[tuple], ignore_order: bool = True, ignore_duplicates: bool = False) -> str:
+
+def query_output_hash(output: list[tuple[Any, ...]], ignore_order: bool = True, ignore_duplicates: bool = False) -> str:
     if ignore_duplicates:
         output = list(set(output))
     if ignore_order:
@@ -18,7 +21,7 @@ def query_output_hash(output: list[tuple], ignore_order: bool = True, ignore_dup
 
 
 # hash that is compatible with bird-bench execution accuracy `set(gold_result) == set(predicted_result)`
-def query_output_hash_bird_ex(output: list[tuple]) -> str:
+def query_output_hash_bird_ex(output: list[tuple[Any, ...]]) -> str:
     return query_output_hash(output, ignore_order=True, ignore_duplicates=True)
 
 
@@ -31,7 +34,7 @@ def execute_with_timeout(
     connection: sqlite3.Connection,
     query: str,
     timeout_sec: float | None = 60.0,
-) -> list[tuple]:
+) -> list[tuple[Any, ...]]:
     def interrupt_query():
         connection.interrupt()
 
@@ -87,7 +90,7 @@ def execute_and_hash_sql(
 
 def execute_and_verify(
     candidate_sql: str,
-    original_sql_result: SqlWithResultInfo,
+    original_sql_result: SqlWithResultInfo[Any],
     conn: sqlite3.Connection,
     timeout_sec: float | None = None,
 ) -> tuple[SqlWithResultInfo[str], bool]:

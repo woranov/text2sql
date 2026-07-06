@@ -4,7 +4,9 @@ import asyncio
 import queue
 import sqlite3
 import threading
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -108,19 +110,25 @@ class DbEnvironment:
     def get_db_info(self, db_id: str) -> DbInfo:
         return self.db_infos[db_id]
 
-    def execute_query(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
+    def get_db_path(self, db_id: str) -> Path:
         db_info = self.get_db_info(db_id)
         db_source = self.db_id_to_collection[db_id].name
         db = database_map[db_source]
-        db_path = str(db_info.get_path(base_path=db.databases_path))
+        return db_info.get_path(base_path=db.databases_path)
 
-        conn = self.cross_db_pool.acquire(db_path)
+    @contextmanager
+    def get_connection(self, db_id: str) -> Generator[sqlite3.Connection, None, None]:
+        db_path = self.get_db_path(db_id)
+        conn = self.cross_db_pool.acquire(str(db_path))
         try:
-            with conn:
-                cursor = conn.cursor()
-                return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
+            yield conn
         finally:
-            self.cross_db_pool.release(db_path, conn)
+            self.cross_db_pool.release(str(db_path), conn)
+
+    def execute_query(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
+        with self.get_connection(db_id) as conn:
+            cursor = conn.cursor()
+            return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
 
     async def execute_query_async(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
         loop = asyncio.get_running_loop()

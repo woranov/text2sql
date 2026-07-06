@@ -3,8 +3,9 @@ from __future__ import annotations
 import itertools
 import logging
 import os
+import re
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Self, cast
@@ -195,7 +196,7 @@ SqlExpr = Annotated[
 
 class UsedColumns(BaseModel):
     columns: list[str]
-    equivalence_classes: dict[str, str] = Field(default_factory=dict)
+    equivalence_classes: dict[str, str] = Field(default_factory=dict, repr=False)
 
     def new_relative_to(self: Self, seen_columns: Collection[str]) -> Self:
         return self.model_copy(update={"columns": [col for col in self.columns if col not in seen_columns]})
@@ -223,6 +224,22 @@ class ValueComparisons(BaseModel):
             update={"comparisons": [comp for comp in self.comparisons if comp.columns not in seen_without_op]}
         )
 
+    def compare(self, seen: Mapping[str, Collection[str]]) -> list[Comparison]:
+        missing: list[Comparison] = []
+
+        def _cleanup(s: str) -> str:
+            return s.strip("%'\"`").lower()
+
+        for req in self.comparisons:
+            req_val = _cleanup(req.right)
+            pred_seen = seen.get(req.left, set())
+            cleaned_preds = [_cleanup(p) for p in pred_seen]
+
+            if not any(p_val in req_val or req_val in p_val for p_val in cleaned_preds):
+                missing.append(req)
+
+        return missing
+
 
 class QueryComposition(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -237,6 +254,13 @@ class QueryComposition(BaseModel):
     # sql_expr: SqlExpr
     required_columns: UsedColumns
     required_comparisons: ValueComparisons
+
+    @property
+    def fixed_step_initial_thought(self) -> str | None:
+        if self.step_initial_thought is None:
+            return None
+
+        return re.sub(r"^\d+\.\s+", "", self.step_initial_thought.strip())
 
     def get_new_required_columns(self, step_map: dict[str, QueryComposition]) -> UsedColumns:
         seen_columns = set()
@@ -375,11 +399,15 @@ def extract_comparisons(
     scope_index: dict[int, Scope],
     virtual_tables: set[str],
     exact_schema_map: models.SchemaCaseMapping,
+    only_string_literals: bool = True,
 ) -> ValueComparisons:
-    COMPARISON_OPS = (exp.EQ, exp.NEQ, exp.Like, exp.ILike)
+    # Added directional operators so we can safely flip them if literals appear on the left
+    COMPARISON_OPS = (exp.EQ, exp.NEQ, exp.Like, exp.ILike, exp.LT, exp.GT, exp.LTE, exp.GTE)
+
+    allow_any_literal = not only_string_literals
 
     def contains_string_literal(n: exp.Expr) -> bool:
-        return bool(n) and any(lit.is_string for lit in n.find_all(exp.Literal))
+        return bool(n) and (any(lit.is_string for lit in n.find_all(exp.Literal)) or allow_any_literal)
 
     def get_columns(n: exp.Expr) -> list[exp.Column]:
         return list(n.find_all(exp.Column)) if n else []
@@ -400,18 +428,51 @@ def extract_comparisons(
             op_str = "LIKE"
         elif isinstance(cond_node, exp.ILike):
             op_str = "ILIKE"
+        elif isinstance(cond_node, exp.LT):
+            op_str = "<"
+        elif isinstance(cond_node, exp.GT):
+            op_str = ">"
+        elif isinstance(cond_node, exp.LTE):
+            op_str = "<="
+        elif isinstance(cond_node, exp.GTE):
+            op_str = ">="
         elif isinstance(cond_node, exp.In):  # pyright: ignore[reportUnnecessaryIsInstance]
             op_str = "IN"
 
         if isinstance(cond_node, COMPARISON_OPS):
-            left, right = cond_node.left, cond_node.right
-            has_col = bool(get_columns(left)) or bool(get_columns(right))
-            has_str = contains_string_literal(left) or contains_string_literal(right)
-            if has_col and has_str:
-                is_match = True
-                cols = get_columns(cond_node)
-                literals = [lit.this for lit in cond_node.find_all(exp.Literal) if lit.is_string]
+            c_left, c_right = cond_node.left, cond_node.right
 
+            left_cols = get_columns(c_left)
+            right_cols = get_columns(c_right)
+
+            left_lits = [lit.this for lit in c_left.find_all(exp.Literal) if (lit.is_string or allow_any_literal)]
+            right_lits = [lit.this for lit in c_right.find_all(exp.Literal) if (lit.is_string or allow_any_literal)]
+
+            # Case A: Identifier Left, Literal Right (e.g., col = 'active')
+            # The "and not" checks prevent extracting literals from column-to-column joins
+            #   (e.g. col1 = CONCAT(col2, 'a'))
+            if left_cols and right_lits and not right_cols:
+                is_match = True
+                cols = left_cols
+                literals = right_lits
+
+            # Case B: Literal Left, Identifier Right (e.g., 'active' = col)
+            elif right_cols and left_lits and not left_cols:
+                is_match = True
+                cols = right_cols
+                literals = left_lits
+
+                # Enforce determinism: flip the operator since we are swapping the operands
+                if op_str == "<":
+                    op_str = ">"
+                elif op_str == ">":
+                    op_str = "<"
+                elif op_str == "<=":
+                    op_str = ">="
+                elif op_str == ">=":
+                    op_str = "<="
+
+        # IN clauses are naturally deterministic (Identifier IN (Literals))
         elif (
             isinstance(cond_node, exp.In)  # pyright: ignore[reportUnnecessaryIsInstance]
             and get_columns(cond_node.this)
@@ -420,7 +481,12 @@ def extract_comparisons(
         ):
             is_match = True
             cols = get_columns(cond_node.this)
-            literals = [lit.this for e in cond_node.expressions for lit in e.find_all(exp.Literal) if lit.is_string]
+            literals = [
+                lit.this
+                for e in cond_node.expressions
+                for lit in e.find_all(exp.Literal)
+                if (lit.is_string or allow_any_literal)
+            ]
 
         if is_match:
             for col in cols:
@@ -429,22 +495,17 @@ def extract_comparisons(
 
                 if not exact_fqn:
                     scope = scope_index.get(id(col))
-
                     if scope:
                         physical_info = trace_to_physical(col, scope)
-
                         if physical_info:
                             physical_table, physical_col_name = physical_info
-
                             base_key = physical_table.name.lower()
                             col_key = physical_col_name.lower()
 
                             if base_key in exact_schema_map:
                                 table_map = exact_schema_map[base_key]
-
                                 exact_table = table_map.get("__name__", physical_table.name)
                                 exact_col = table_map.get(col_key, physical_col_name)
-
                                 exact_fqn = db_schema.canonicalize_identifier((exact_table, exact_col))
 
                 if not exact_fqn:
@@ -460,11 +521,11 @@ def extract_comparisons(
     # Sort prior to scrubbing for deterministic Pydantic list outputs
     for col, op, val in sorted(list(raw_comparisons)):
         parts = col.split(".")
-        if len(parts) > 1:
-            if parts[0].lower().strip('`"') not in virtual_tables:
-                filtered_comparisons.append((col, op, val))
-        else:
-            filtered_comparisons.append((col, op, val))
+
+        if len(parts) > 1 and parts[0].lower().strip('`"') in virtual_tables:
+            continue
+
+        filtered_comparisons.append(Comparison(left=col, op=op, right=val))
 
     return ValueComparisons(comparisons=filtered_comparisons)
 
@@ -777,6 +838,7 @@ def build_query_plan(
             virtual_tables=virtual_tables,
             scope_index=block_scope_index,
             exact_schema_map=exact_schema_map,
+            only_string_literals=True,
         )
 
         steps.append(
@@ -1013,43 +1075,45 @@ USER_PROMPT_TEMPLATE = env.from_string(USER_PROMPT)
 
 
 def _fix_steps_prose(prose: str) -> str:
+    # Find the beginning of the first enumerated item.
     if (enum_start_idx := prose.find(": 1.")) == -1:
         return prose
 
-    fixed_prose = prose
-    fixed_prose = fixed_prose[:enum_start_idx] + ":\n1." + fixed_prose[enum_start_idx + 4 :]
+    prose = prose[:enum_start_idx] + ":\n1." + prose[enum_start_idx + 4 :]
 
-    curr_idx = enum_start_idx + 3
+    # Continue searching after "1."
+    curr_idx = prose.find("\n1.", enum_start_idx) + len("\n1.")
+
     counter = itertools.count(start=2)
-    enums_starts = (f"{cnt}. " for cnt in counter)
-
-    double_nl_in_prose = "\n\n" in fixed_prose[curr_idx:]
 
     while True:
-        if double_nl_in_prose:
-            next_double_nl_idx = fixed_prose.find("\n\n", curr_idx)
+        cnt = next(counter)
 
-            if next_double_nl_idx == -1:
-                break
-        else:
-            next_double_nl_idx = None
-
-        curr_para = fixed_prose[curr_idx:next_double_nl_idx]
-        if not curr_para.strip():
+        # Find the next occurrence of "<whitespace><cnt>. "
+        match = re.search(
+            rf"(?<!\d)(?<=\s){cnt}\. ",
+            prose[curr_idx:],
+        )
+        if match is None:
             break
 
-        enum_prefix = next(enums_starts)
-        enum_start_idx = fixed_prose.find(enum_prefix, curr_idx, next_double_nl_idx)
-        if enum_start_idx == -1:
+        enum_start_idx = curr_idx + match.start()
+
+        # If we've crossed a paragraph boundary, stop.
+        if "\n\n" in prose[curr_idx:enum_start_idx]:
             break
 
-        left_part = fixed_prose[:enum_start_idx].rstrip()
-        fixed_prose = left_part + "\n" + fixed_prose[enum_start_idx:]
-        curr_idx = len(left_part) + 1 + len(enum_prefix)
+        # Already on its own line.
+        if enum_start_idx > 0 and prose[enum_start_idx - 1] == "\n":
+            curr_idx = enum_start_idx + len(f"{cnt}. ")
+            continue
 
-        curr_idx = enum_start_idx + len(enum_prefix)
+        prose = prose[:enum_start_idx].rstrip() + "\n" + prose[enum_start_idx:]
 
-    return fixed_prose
+        # Continue after the inserted item.
+        curr_idx = enum_start_idx + 1 + len(f"{cnt}. ")
+
+    return prose
 
 
 class DecomposedStepThoughts(BaseModel):

@@ -29,6 +29,7 @@ datasets/*.json
 scratch/
 backup/
 outputs/**/*.parquet
+synthesis/
 *qdrant/
 
 .env
