@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
+import math
 import os
 import random
 import sys
 import traceback
 from contextlib import contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 import dotenv
 
@@ -31,6 +34,26 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PLANS_FILE = "plans_merged_train-polished-train.jsonl"
 NEG_INF = float("-inf")
+_TASK_STDOUT: ContextVar[TextIO | None] = ContextVar("task_stdout", default=None)
+
+
+class _TaskStdoutRouter:
+    """Dispatch stdout to a task-local stream while retaining a batch-wide fallback."""
+
+    def __init__(self, fallback: TextIO):
+        self._fallback = fallback
+
+    def _stream(self) -> TextIO:
+        return _TASK_STDOUT.get() or self._fallback
+
+    def write(self, text: str) -> int:
+        return self._stream().write(text)
+
+    def flush(self) -> None:
+        self._stream().flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream(), name)
 
 
 @dataclass(slots=True)
@@ -44,12 +67,14 @@ class CandidateAttempt:
 @dataclass(slots=True)
 class QuestionRunOutcome:
     question_id: str
-    status: Literal["ok", "skipped", "failed"]
+    status: Literal["accepted", "rejected", "skipped", "failed", "cancelled"]
     linking_score: float | None = None
     completion_score: float | None = None
     linking_attempts: int = 0
     completion_attempts: int = 0
+    rejection_reason: str | None = None
     error: str | None = None
+    log_path: str | None = None
 
 
 @dataclass(slots=True)
@@ -108,15 +133,41 @@ def _completion_score(results: StepResults) -> float:
     return float(final_step.sql_trace.grading.total_score)
 
 
-@contextmanager
-def _suppress_stdout(enabled: bool):
-    if not enabled:
-        yield
-        return
+def _has_bird_ex(results: StepResults) -> bool:
+    if not results.step_results:
+        return False
 
+    final_sql_trace = results.step_results[-1].sql_trace
+    grading = final_sql_trace.grading if final_sql_trace is not None else None
+    return bool(grading and grading.execution_success and grading.lenient_equivalence)
+
+
+def _persist_outcomes(outcomes: list[QuestionRunOutcome], output_dir: Path) -> Path:
+    """Persist the outcome of the current invocation, including rejected, failed, and cancelled questions."""
+    path = output_dir / "batch_outcomes.jsonl"
+    tmp_path = path.with_suffix(".tmp")
+
+    with tmp_path.open("w", encoding="utf-8") as f:
+        for outcome in outcomes:
+            row = asdict(outcome)
+            for score_name in ("linking_score", "completion_score"):
+                score = row[score_name]
+                if isinstance(score, float) and not math.isfinite(score):
+                    row[score_name] = None
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    tmp_path.replace(path)
+    logger.info("Persisted %d batch outcomes to %s", len(outcomes), path)
+    return path
+
+
+@contextmanager
+def _route_task_stdout(*, silence_fallback: bool):
+    """Route stdout to per-task files, falling back to the terminal or /dev/null."""
     original_stdout = sys.stdout
     with open(os.devnull, "w") as devnull:
-        sys.stdout = devnull
+        fallback = devnull if silence_fallback else original_stdout
+        sys.stdout = _TaskStdoutRouter(fallback)  # type: ignore[assignment]
         try:
             yield
         finally:
@@ -208,12 +259,8 @@ async def _run_linking_candidate(
         )
 
     except Exception:
-        return CandidateAttempt(
-            label=label,
-            score=NEG_INF,
-            results=None,
-            error=traceback.format_exc(),
-        )
+        logger.exception("[%s] Schema-linking candidate %s failed", question_id, label)
+        raise
 
 
 async def _run_completion_candidate(
@@ -260,12 +307,8 @@ async def _run_completion_candidate(
         )
 
     except Exception:
-        return CandidateAttempt(
-            label=label,
-            score=NEG_INF,
-            results=None,
-            error=traceback.format_exc(),
-        )
+        logger.exception("[%s] Completion candidate %s failed", question_id, label)
+        raise
 
 
 async def _process_question(
@@ -281,6 +324,7 @@ async def _process_question(
         config.skip_existing_complete
         and existing is not None
         and _is_complete_trace(existing, expected_steps=len(query_plan.steps))
+        and _has_bird_ex(existing)
     ):
         return QuestionRunOutcome(
             question_id=question_id,
@@ -377,9 +421,6 @@ async def _process_question(
         best_completion = _pick_best_attempt(completion_attempts, question_id=question_id, phase="full-completion")
         assert best_completion.results is not None
 
-        # Persist only the selected final trace.
-        persist_results(best_completion.results, env.synthesis_dir)
-
         logger.info(
             "[%s] Selected completion candidate %s with score %.2f",
             question_id,
@@ -387,9 +428,23 @@ async def _process_question(
             best_completion.score,
         )
 
+        if not _has_bird_ex(best_completion.results):
+            logger.warning("[%s] Rejected trace: final SQL does not satisfy BIRD EX", question_id)
+            return QuestionRunOutcome(
+                question_id=question_id,
+                status="rejected",
+                linking_score=best_linking.score,
+                completion_score=best_completion.score,
+                linking_attempts=len(linking_attempts),
+                completion_attempts=len(completion_attempts),
+                rejection_reason="final_sql_not_bird_ex",
+            )
+
+        # Persist only traces whose final SQL satisfies BIRD EX.
+        persist_results(best_completion.results, env.synthesis_dir)
         return QuestionRunOutcome(
             question_id=question_id,
-            status="ok",
+            status="accepted",
             linking_score=best_linking.score,
             completion_score=best_completion.score,
             linking_attempts=len(linking_attempts),
@@ -398,15 +453,7 @@ async def _process_question(
 
     except Exception:
         logger.exception("[%s] Failed during batch generation", question_id)
-        return QuestionRunOutcome(
-            question_id=question_id,
-            status="failed",
-            linking_score=None,
-            completion_score=None,
-            linking_attempts=len(linking_attempts),
-            completion_attempts=len(completion_attempts),
-            error=traceback.format_exc(),
-        )
+        raise
 
 
 async def batch_generate_traces_async(
@@ -481,24 +528,94 @@ async def batch_generate_traces_async(
     logger.info("Output dir=%s", output_dir)
 
     semaphore = asyncio.Semaphore(max(1, cfg.question_concurrency))
+    logs_dir = output_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    question_log_paths = {
+        question_id: logs_dir / f"{question_id.replace('/', '_').replace(' ', '_')}.log"
+        for question_id in resolved_question_ids
+    }
 
     async def run_one(question_id: str) -> QuestionRunOutcome:
-        async with semaphore:
-            return await _process_question(env=env, question_id=question_id, config=cfg)
+        log_path = question_log_paths[question_id]
+        with log_path.open("w", encoding="utf-8", buffering=1) as log_file:
+            token = _TASK_STDOUT.set(log_file)
+            try:
+                async with semaphore:
+                    outcome = await _process_question(env=env, question_id=question_id, config=cfg)
+                outcome.log_path = str(log_path.relative_to(output_dir))
+                return outcome
+            except BaseException:
+                traceback.print_exc(file=log_file)
+                raise
+            finally:
+                _TASK_STDOUT.reset(token)
 
-    with _suppress_stdout(cfg.silence_worker_output):
-        outcomes = await asyncio.gather(*(run_one(question_id) for question_id in resolved_question_ids))
+    tasks = {
+        asyncio.create_task(run_one(question_id), name=f"trace-generation:{question_id}"): question_id
+        for question_id in resolved_question_ids
+    }
 
-    ok_count = sum(1 for outcome in outcomes if outcome.status == "ok")
+    with _route_task_stdout(silence_fallback=cfg.silence_worker_output):
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+
+        failures = [
+            (tasks[task], error) for task in done if not task.cancelled() if (error := task.exception()) is not None
+        ]
+
+        if failures:
+            logger.error("Cancelling %d pending question task(s) after the first batch error", len(pending))
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    outcomes_by_question_id: dict[str, QuestionRunOutcome] = {}
+    for task, question_id in tasks.items():
+        if task.cancelled():
+            outcomes_by_question_id[question_id] = QuestionRunOutcome(
+                question_id=question_id,
+                status="cancelled",
+                error="Cancelled after another question task failed.",
+                log_path=str(question_log_paths[question_id].relative_to(output_dir)),
+            )
+            continue
+
+        error = task.exception()
+        if error is not None:
+            outcomes_by_question_id[question_id] = QuestionRunOutcome(
+                question_id=question_id,
+                status="failed",
+                error="".join(traceback.format_exception(error)),
+                log_path=str(question_log_paths[question_id].relative_to(output_dir)),
+            )
+            continue
+
+        outcomes_by_question_id[question_id] = task.result()
+
+    outcomes = [outcomes_by_question_id[question_id] for question_id in resolved_question_ids]
+    _persist_outcomes(outcomes, output_dir)
+
+    accepted_count = sum(1 for outcome in outcomes if outcome.status == "accepted")
+    rejected_count = sum(1 for outcome in outcomes if outcome.status == "rejected")
     skipped_count = sum(1 for outcome in outcomes if outcome.status == "skipped")
     failed_count = sum(1 for outcome in outcomes if outcome.status == "failed")
+    cancelled_count = sum(1 for outcome in outcomes if outcome.status == "cancelled")
 
     logger.info(
-        "Batch finished: ok=%d skipped=%d failed=%d",
-        ok_count,
+        "Batch finished: accepted=%d rejected=%d skipped=%d failed=%d cancelled=%d",
+        accepted_count,
+        rejected_count,
         skipped_count,
         failed_count,
+        cancelled_count,
     )
+
+    if failures:
+        failed_ids = ", ".join(question_id for question_id, _ in failures)
+        first_error = failures[0][1]
+        raise RuntimeError(
+            f"Trace generation failed for {len(failures)} question(s): {failed_ids}. "
+            + f"Pending tasks were cancelled; all outcomes were persisted to {output_dir / 'batch_outcomes.jsonl'}."
+        ) from first_error
 
     return outcomes
 
@@ -533,6 +650,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
+        "-o",
         type=Path,
         default=Path("./synthesis/batch_outputs"),
         help="Directory where selected traces are persisted.",
@@ -640,11 +758,18 @@ def main() -> None:
         config=cfg,
     )
 
-    ok = sum(1 for outcome in outcomes if outcome.status == "ok")
+    accepted = sum(1 for outcome in outcomes if outcome.status == "accepted")
+    rejected = sum(1 for outcome in outcomes if outcome.status == "rejected")
     skipped = sum(1 for outcome in outcomes if outcome.status == "skipped")
     failed = sum(1 for outcome in outcomes if outcome.status == "failed")
 
-    logger.info("Summary: ok=%d skipped=%d failed=%d", ok, skipped, failed)
+    logger.info(
+        "Summary: accepted=%d rejected=%d skipped=%d failed=%d",
+        accepted,
+        rejected,
+        skipped,
+        failed,
+    )
 
 
 if __name__ == "__main__":

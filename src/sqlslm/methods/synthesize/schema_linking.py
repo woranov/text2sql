@@ -387,6 +387,7 @@ llm = ChatOpenRouter(
     # model="qwen/qwen3.5-9b",e
     # model="qwen/qwen3.5-27b",
     model="qwen/qwen3.5-397b-a17b",
+    # model="qwen/qwen3.5-122b-a10b",
     base_url="https://openrouter.ai/api/v1",
     api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
     temperature=0.6,

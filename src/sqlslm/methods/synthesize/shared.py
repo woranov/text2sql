@@ -489,7 +489,7 @@ Queries you ran:
 
 Objectives you completed:
 {% for sql_data in summary.per_step_submitted_sqls -%}
-* `{{ sql_data["alias"] }}` — {{ summary.query_plan.steps[loop.index0].step_initial_thought }}
+* {{ summary.query_plan.steps[loop.index0].fixed_step_initial_thought }}
 ```sql
 {{ sql_data["sql"] | trim }}
 ```
