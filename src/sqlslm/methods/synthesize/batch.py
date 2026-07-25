@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Any, Literal, TextIO
 
 import dotenv
 
@@ -24,7 +24,7 @@ from sqlslm.methods.synthesize.decomposition import QueryPlan
 
 from .schema_linking import run_linking_step_async
 from .schemas import Environment, LoadResultsFn, StepResults
-from .shared import load_results, persist_results
+from .shared import ConsecutiveModelErrorLimitExceeded, load_results, persist_results
 from .sql_generation import run_sql_gen_step_async
 
 dotenv.load_dotenv()
@@ -62,6 +62,10 @@ class CandidateAttempt:
     score: float
     results: StepResults | None
     error: str | None
+
+
+class AllCandidatesFailedError(RuntimeError):
+    """All candidate attempts ended in an expected model-loop failure."""
 
 
 @dataclass(slots=True)
@@ -142,22 +146,72 @@ def _has_bird_ex(results: StepResults) -> bool:
     return bool(grading and grading.execution_success and grading.lenient_equivalence)
 
 
+def _existing_accepted_outcome(*, env: Environment, question_id: str, config: BatchConfig) -> QuestionRunOutcome | None:
+    query_plan = env.query_plans_by_id[question_id]
+    existing = load_results(question_id, env.synthesis_dir)
+    if not (
+        config.skip_existing_complete
+        and existing is not None
+        and _is_complete_trace(existing, expected_steps=len(query_plan.steps))
+        and _has_bird_ex(existing)
+    ):
+        return None
+
+    return QuestionRunOutcome(
+        question_id=question_id,
+        status="skipped",
+        linking_score=_linking_score(existing, step_idx=0),
+        completion_score=_completion_score(existing),
+    )
+
+
+def _outcome_to_json_row(outcome: QuestionRunOutcome) -> dict[str, Any]:
+    row = asdict(outcome)
+    for score_name in ("linking_score", "completion_score"):
+        score = row[score_name]
+        if isinstance(score, float) and not math.isfinite(score):
+            row[score_name] = None
+    return row
+
+
+def _load_latest_outcomes(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+
+    outcomes_by_question_id: dict[str, dict[str, Any]] = {}
+    with path.open(encoding="utf-8") as f:
+        for line_number, line in enumerate(f, start=1):
+            if not (line := line.strip()):
+                continue
+
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(question_id := row.get("question_id"), str):
+                raise ValueError(f"Invalid outcome entry at {path}:{line_number}: missing string question_id.")
+
+            # A legacy manifest may contain duplicate rows; the last one is its latest outcome.
+            outcomes_by_question_id[question_id] = row
+
+    return outcomes_by_question_id
+
+
 def _persist_outcomes(outcomes: list[QuestionRunOutcome], output_dir: Path) -> Path:
-    """Persist the outcome of the current invocation, including rejected, failed, and cancelled questions."""
+    """Merge this invocation into an atomic latest-outcome registry keyed by question ID."""
     path = output_dir / "batch_outcomes.jsonl"
+    outcomes_by_question_id = _load_latest_outcomes(path)
+    outcomes_by_question_id.update({outcome.question_id: _outcome_to_json_row(outcome) for outcome in outcomes})
     tmp_path = path.with_suffix(".tmp")
 
     with tmp_path.open("w", encoding="utf-8") as f:
-        for outcome in outcomes:
-            row = asdict(outcome)
-            for score_name in ("linking_score", "completion_score"):
-                score = row[score_name]
-                if isinstance(score, float) and not math.isfinite(score):
-                    row[score_name] = None
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        for question_id in sorted(outcomes_by_question_id, key=lambda qid: int(qid.rpartition("/")[-1])):
+            f.write(json.dumps(outcomes_by_question_id[question_id], ensure_ascii=False) + "\n")
 
     tmp_path.replace(path)
-    logger.info("Persisted %d batch outcomes to %s", len(outcomes), path)
+    logger.info(
+        "Updated %d outcome(s); registry now contains %d question(s): %s",
+        len(outcomes),
+        len(outcomes_by_question_id),
+        path,
+    )
     return path
 
 
@@ -183,7 +237,7 @@ def _pick_best_attempt(attempts: list[CandidateAttempt], *, question_id: str, ph
         f"[{attempt.label}]\n{attempt.error or 'No error details captured.'}" for attempt in attempts if attempt.error
     ]
     details = "\n\n".join(error_blocks) if error_blocks else "No candidate produced a usable result."
-    raise RuntimeError(f"All {phase} candidates failed for {question_id}.\n{details}")
+    raise AllCandidatesFailedError(f"All {phase} candidates failed for {question_id}.\n{details}")
 
 
 async def _complete_trace_from_seed(
@@ -258,9 +312,11 @@ async def _run_linking_candidate(
             error=None,
         )
 
-    except Exception:
-        logger.exception("[%s] Schema-linking candidate %s failed", question_id, label)
-        raise
+    except ConsecutiveModelErrorLimitExceeded:
+        error = traceback.format_exc()
+        logger.warning("[%s] Schema-linking candidate %s stopped after repeated model errors", question_id, label)
+        print(f"Schema-linking candidate {label} stopped after repeated model errors.\n{error}", end="")
+        return CandidateAttempt(label=label, score=NEG_INF, results=None, error=error)
 
 
 async def _run_completion_candidate(
@@ -306,9 +362,11 @@ async def _run_completion_candidate(
             error=None,
         )
 
-    except Exception:
-        logger.exception("[%s] Completion candidate %s failed", question_id, label)
-        raise
+    except ConsecutiveModelErrorLimitExceeded:
+        error = traceback.format_exc()
+        logger.warning("[%s] Completion candidate %s stopped after repeated model errors", question_id, label)
+        print(f"Completion candidate {label} stopped after repeated model errors.\n{error}", end="")
+        return CandidateAttempt(label=label, score=NEG_INF, results=None, error=error)
 
 
 async def _process_question(
@@ -317,21 +375,8 @@ async def _process_question(
     question_id: str,
     config: BatchConfig,
 ) -> QuestionRunOutcome:
-    query_plan = env.query_plans_by_id[question_id]
-
-    existing = load_results(question_id, env.synthesis_dir)
-    if (
-        config.skip_existing_complete
-        and existing is not None
-        and _is_complete_trace(existing, expected_steps=len(query_plan.steps))
-        and _has_bird_ex(existing)
-    ):
-        return QuestionRunOutcome(
-            question_id=question_id,
-            status="skipped",
-            linking_score=_linking_score(existing, step_idx=0),
-            completion_score=_completion_score(existing),
-        )
+    if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=config):
+        return existing_outcome
 
     linking_attempts: list[CandidateAttempt] = []
     completion_attempts: list[CandidateAttempt] = []
@@ -451,6 +496,17 @@ async def _process_question(
             completion_attempts=len(completion_attempts),
         )
 
+    except AllCandidatesFailedError as e:
+        logger.warning("[%s] No usable candidate trace: %s", question_id, e)
+        return QuestionRunOutcome(
+            question_id=question_id,
+            status="failed",
+            linking_score=max((attempt.score for attempt in linking_attempts), default=None),
+            completion_score=max((attempt.score for attempt in completion_attempts), default=None),
+            linking_attempts=len(linking_attempts),
+            completion_attempts=len(completion_attempts),
+            error=str(e),
+        )
     except Exception:
         logger.exception("[%s] Failed during batch generation", question_id)
         raise
@@ -537,6 +593,11 @@ async def batch_generate_traces_async(
 
     async def run_one(question_id: str) -> QuestionRunOutcome:
         log_path = question_log_paths[question_id]
+        if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=cfg):
+            if log_path.exists():
+                existing_outcome.log_path = str(log_path.relative_to(output_dir))
+            return existing_outcome
+
         with log_path.open("w", encoding="utf-8", buffering=1) as log_file:
             token = _TASK_STDOUT.set(log_file)
             try:
@@ -712,6 +773,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="enable_run_sql",
         help="Disable run_sql for the initial linking attempt when starting from scratch.",
     )
+
     parser.add_argument(
         "--no-silence-workers",
         action="store_false",
