@@ -27,7 +27,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from sqlslm import db_utils, models
-from sqlslm.methods.config import Config
+from sqlslm.methods.config import DEFAULT_LLM_MODEL, Config
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.synthesize.grading import SqlGrader
 from sqlslm.methods.tools import AgentToolkit, RunSQLTool
@@ -482,7 +482,7 @@ def create_sql_agent(config: Config) -> AgentT:
     return cast(
         AgentT,
         create_agent(  # pyright: ignore[reportCallIssue]
-            model=llm,
+            model=llm.model_copy(update={"model_name": config.model}),
             tools=config.tools.get_tools(),
             state_schema=SqlGenerationState,
             context_schema=MiddlewareContext,
@@ -628,6 +628,7 @@ async def run_sql_gen_step_async(
     load_results_fn: LoadResultsFn = load_results,
     question_id: str | None = None,
     step: int | None = None,
+    model: str = DEFAULT_LLM_MODEL,
     persist: bool = True,
 ) -> tuple[StepResult, StepResults]:
     ex = env.get_ex(question_id)
@@ -669,6 +670,7 @@ async def run_sql_gen_step_async(
         tools=toolkit,
         db_env=env.db_env,
         search_env=env.search_env,
+        model=model,
     )
     agent = create_sql_agent(config)
 

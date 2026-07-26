@@ -29,7 +29,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from sqlslm import models, optimize_sql
-from sqlslm.methods.config import Config
+from sqlslm.methods.config import DEFAULT_LLM_MODEL, Config
 from sqlslm.methods.db_schema import canonicalize_identifier, get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.tools import AgentTool, AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
@@ -475,7 +475,7 @@ def create_sql_agent(config: Config) -> AgentT:
     return cast(
         AgentT,
         create_agent(  # pyright: ignore[reportCallIssue]
-            model=llm,
+            model=llm.model_copy(update={"model_name": config.model}),
             tools=config.tools.get_tools(),
             state_schema=SchemaLinkingState,
             context_schema=MiddlewareContext,
@@ -677,6 +677,7 @@ async def run_linking_step_async(
     step: int | None = None,
     enable_schema_tools: bool = True,
     enable_run_sql: bool = True,
+    model: str = DEFAULT_LLM_MODEL,
     persist: bool = True,
 ) -> tuple[StepResult, StepResults]:
     ex = env.exs_by_id[question_id] if question_id else random.choice(list(env.exs_by_id.values()))
@@ -715,6 +716,7 @@ async def run_linking_step_async(
         tools=toolkit,
         db_env=env.db_env,
         search_env=env.search_env,
+        model=model,
     )
     agent = create_sql_agent(config)
 

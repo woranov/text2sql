@@ -9,6 +9,7 @@ import os
 import random
 import sys
 import traceback
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -16,9 +17,11 @@ from pathlib import Path
 from typing import Any, Literal, TextIO
 
 import dotenv
+import httpx
 
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
+from sqlslm.methods.config import DEFAULT_LLM_MODEL
 from sqlslm.methods.envs import DbEnvironment, SemanticSearchEnvironment
 from sqlslm.methods.synthesize.decomposition import QueryPlan
 
@@ -65,13 +68,14 @@ class CandidateAttempt:
 
 
 class AllCandidatesFailedError(RuntimeError):
-    """All candidate attempts ended in an expected model-loop failure."""
+    """All candidate attempts failed without producing a usable result."""
 
 
 @dataclass(slots=True)
 class QuestionRunOutcome:
     question_id: str
     status: Literal["accepted", "rejected", "skipped", "failed", "cancelled"]
+    model: str = DEFAULT_LLM_MODEL
     linking_score: float | None = None
     completion_score: float | None = None
     linking_attempts: int = 0
@@ -87,9 +91,12 @@ class BatchConfig:
     completion_score_threshold: float = 60.0
     retry_candidates: int = 5
     question_concurrency: int = 1
+    candidate_concurrency: int = 12
+    model: str = DEFAULT_LLM_MODEL
     enable_schema_tools: bool = True
     enable_run_sql: bool = True
     skip_existing_complete: bool = True
+    skip_rejected_outcomes: bool = True
     silence_worker_output: bool = True
 
 
@@ -160,8 +167,34 @@ def _existing_accepted_outcome(*, env: Environment, question_id: str, config: Ba
     return QuestionRunOutcome(
         question_id=question_id,
         status="skipped",
+        model=config.model,
         linking_score=_linking_score(existing, step_idx=0),
         completion_score=_completion_score(existing),
+    )
+
+
+def _existing_rejected_outcome(
+    *,
+    previous_outcomes: dict[str, dict[str, Any]],
+    question_id: str,
+    config: BatchConfig,
+) -> QuestionRunOutcome | None:
+    if not config.skip_rejected_outcomes:
+        return None
+
+    previous = previous_outcomes.get(question_id)
+    if previous is None or previous.get("status") != "rejected":
+        return None
+
+    return QuestionRunOutcome(
+        question_id=question_id,
+        status="skipped",
+        model=previous.get("model", config.model),
+        linking_score=previous.get("linking_score"),
+        completion_score=previous.get("completion_score"),
+        linking_attempts=previous.get("linking_attempts", 0),
+        completion_attempts=previous.get("completion_attempts", 0),
+        rejection_reason="previously_rejected",
     )
 
 
@@ -198,7 +231,11 @@ def _persist_outcomes(outcomes: list[QuestionRunOutcome], output_dir: Path) -> P
     """Merge this invocation into an atomic latest-outcome registry keyed by question ID."""
     path = output_dir / "batch_outcomes.jsonl"
     outcomes_by_question_id = _load_latest_outcomes(path)
-    outcomes_by_question_id.update({outcome.question_id: _outcome_to_json_row(outcome) for outcome in outcomes})
+    # A skipped item did not run generation, so it must not replace the prior
+    # manifest entry (including its original model and outcome metadata).
+    outcomes_by_question_id.update(
+        {outcome.question_id: _outcome_to_json_row(outcome) for outcome in outcomes if outcome.status != "skipped"}
+    )
     tmp_path = path.with_suffix(".tmp")
 
     with tmp_path.open("w", encoding="utf-8") as f:
@@ -228,6 +265,14 @@ def _route_task_stdout(*, silence_fallback: bool):
             sys.stdout = original_stdout
 
 
+async def _run_with_candidate_slot(
+    candidate_semaphore: asyncio.Semaphore, candidate_factory: Callable[[], Awaitable[CandidateAttempt]]
+) -> CandidateAttempt:
+    """Limit concurrent model workflows without serializing whole questions."""
+    async with candidate_semaphore:
+        return await candidate_factory()
+
+
 def _pick_best_attempt(attempts: list[CandidateAttempt], *, question_id: str, phase: str) -> CandidateAttempt:
     valid_attempts = [attempt for attempt in attempts if attempt.results is not None]
     if valid_attempts:
@@ -246,6 +291,7 @@ async def _complete_trace_from_seed(
     question_id: str,
     seed_results: StepResults,
     start_step: int,
+    model: str,
 ) -> StepResults:
     query_plan = env.query_plans_by_id[question_id]
 
@@ -263,6 +309,7 @@ async def _complete_trace_from_seed(
             load_results_fn=load_results_fn,
             question_id=question_id,
             step=step_idx,
+            model=model,
             persist=False,
         )
         store.save(results)
@@ -273,6 +320,7 @@ async def _complete_trace_from_seed(
                 load_results_fn=load_results_fn,
                 question_id=question_id,
                 step=step_idx + 1,
+                model=model,
                 persist=False,
             )
             store.save(results)
@@ -289,6 +337,7 @@ async def _run_linking_candidate(
     attempt_idx: int,
     enable_schema_tools: bool,
     enable_run_sql: bool,
+    model: str,
 ) -> CandidateAttempt:
     label = f"linking-step-{step_idx}-cand-{attempt_idx}"
 
@@ -301,6 +350,7 @@ async def _run_linking_candidate(
             step=step_idx,
             enable_schema_tools=enable_schema_tools,
             enable_run_sql=enable_run_sql,
+            model=model,
             persist=False,
         )
         store.save(results)
@@ -312,10 +362,10 @@ async def _run_linking_candidate(
             error=None,
         )
 
-    except ConsecutiveModelErrorLimitExceeded:
+    except (ConsecutiveModelErrorLimitExceeded, httpx.HTTPError) as exc:
         error = traceback.format_exc()
-        logger.warning("[%s] Schema-linking candidate %s stopped after repeated model errors", question_id, label)
-        print(f"Schema-linking candidate {label} stopped after repeated model errors.\n{error}", end="")
+        logger.warning("[%s] Schema-linking candidate %s failed: %s", question_id, label, exc)
+        print(f"Schema-linking candidate {label} failed.\n{error}", end="")
         return CandidateAttempt(label=label, score=NEG_INF, results=None, error=error)
 
 
@@ -326,6 +376,7 @@ async def _run_completion_candidate(
     seed_results: StepResults,
     start_step: int,
     attempt_idx: int,
+    model: str,
     rerun_step0_linking_if_nonperfect: bool = False,
 ) -> CandidateAttempt:
     label = f"completion-from-{start_step}-cand-{attempt_idx}"
@@ -343,6 +394,7 @@ async def _run_completion_candidate(
                 step=0,
                 enable_schema_tools=seed_results.enable_schema_tools,
                 enable_run_sql=seed_results.enable_run_sql,
+                model=model,
                 persist=False,
             )
             relink_store.save(relinked_results)
@@ -353,6 +405,7 @@ async def _run_completion_candidate(
             question_id=question_id,
             seed_results=working_seed,
             start_step=start_step,
+            model=model,
         )
 
         return CandidateAttempt(
@@ -362,10 +415,10 @@ async def _run_completion_candidate(
             error=None,
         )
 
-    except ConsecutiveModelErrorLimitExceeded:
+    except (ConsecutiveModelErrorLimitExceeded, httpx.HTTPError) as exc:
         error = traceback.format_exc()
-        logger.warning("[%s] Completion candidate %s stopped after repeated model errors", question_id, label)
-        print(f"Completion candidate {label} stopped after repeated model errors.\n{error}", end="")
+        logger.warning("[%s] Completion candidate %s failed: %s", question_id, label, exc)
+        print(f"Completion candidate {label} failed.\n{error}", end="")
         return CandidateAttempt(label=label, score=NEG_INF, results=None, error=error)
 
 
@@ -374,6 +427,7 @@ async def _process_question(
     env: Environment,
     question_id: str,
     config: BatchConfig,
+    candidate_semaphore: asyncio.Semaphore,
 ) -> QuestionRunOutcome:
     if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=config):
         return existing_outcome
@@ -383,14 +437,18 @@ async def _process_question(
 
     try:
         logger.info("[%s] Running initial schema-linking candidate", question_id)
-        initial_linking = await _run_linking_candidate(
-            env=env,
-            question_id=question_id,
-            seed_results=None,
-            step_idx=0,
-            attempt_idx=0,
-            enable_schema_tools=config.enable_schema_tools,
-            enable_run_sql=config.enable_run_sql,
+        initial_linking = await _run_with_candidate_slot(
+            candidate_semaphore,
+            lambda: _run_linking_candidate(
+                env=env,
+                question_id=question_id,
+                seed_results=None,
+                step_idx=0,
+                attempt_idx=0,
+                enable_schema_tools=config.enable_schema_tools,
+                enable_run_sql=config.enable_run_sql,
+                model=config.model,
+            ),
         )
         linking_attempts.append(initial_linking)
 
@@ -404,14 +462,18 @@ async def _process_question(
             )
             extra_linking_attempts = await asyncio.gather(
                 *[
-                    _run_linking_candidate(
-                        env=env,
-                        question_id=question_id,
-                        seed_results=None,
-                        step_idx=0,
-                        attempt_idx=i,
-                        enable_schema_tools=config.enable_schema_tools,
-                        enable_run_sql=config.enable_run_sql,
+                    _run_with_candidate_slot(
+                        candidate_semaphore,
+                        lambda: _run_linking_candidate(
+                            env=env,
+                            question_id=question_id,
+                            seed_results=None,
+                            step_idx=0,
+                            attempt_idx=i,
+                            enable_schema_tools=config.enable_schema_tools,
+                            enable_run_sql=config.enable_run_sql,
+                            model=config.model,
+                        ),
                     )
                     for i in range(1, config.retry_candidates + 1)
                 ]
@@ -420,6 +482,7 @@ async def _process_question(
 
         best_linking = _pick_best_attempt(linking_attempts, question_id=question_id, phase="schema-linking")
         assert best_linking.results is not None
+        best_linking_results = best_linking.results
 
         logger.info(
             "[%s] Selected linking candidate %s with score %.2f",
@@ -429,17 +492,21 @@ async def _process_question(
         )
 
         logger.info("[%s] Running initial full-trace completion candidate", question_id)
-        initial_completion = await _run_completion_candidate(
-            env=env,
-            question_id=question_id,
-            seed_results=best_linking.results,
-            start_step=0,
-            attempt_idx=0,
+        initial_completion = await _run_with_candidate_slot(
+            candidate_semaphore,
+            lambda: _run_completion_candidate(
+                env=env,
+                question_id=question_id,
+                seed_results=best_linking_results,
+                start_step=0,
+                attempt_idx=0,
+                model=config.model,
+            ),
         )
         completion_attempts.append(initial_completion)
 
         if initial_completion.score < config.completion_score_threshold:
-            should_rerun_step0_linking = _linking_score(best_linking.results, step_idx=0) < 100.0
+            should_rerun_step0_linking = _linking_score(best_linking_results, step_idx=0) < 100.0
             logger.info(
                 "[%s] Initial completion score %.2f < %.2f; launching %d parallel retries%s",
                 question_id,
@@ -450,13 +517,17 @@ async def _process_question(
             )
             extra_completion_attempts = await asyncio.gather(
                 *[
-                    _run_completion_candidate(
-                        env=env,
-                        question_id=question_id,
-                        seed_results=best_linking.results,
-                        start_step=0,
-                        attempt_idx=i,
-                        rerun_step0_linking_if_nonperfect=should_rerun_step0_linking,
+                    _run_with_candidate_slot(
+                        candidate_semaphore,
+                        lambda: _run_completion_candidate(
+                            env=env,
+                            question_id=question_id,
+                            seed_results=best_linking_results,
+                            start_step=0,
+                            attempt_idx=i,
+                            model=config.model,
+                            rerun_step0_linking_if_nonperfect=should_rerun_step0_linking,
+                        ),
                     )
                     for i in range(1, config.retry_candidates + 1)
                 ]
@@ -478,6 +549,7 @@ async def _process_question(
             return QuestionRunOutcome(
                 question_id=question_id,
                 status="rejected",
+                model=config.model,
                 linking_score=best_linking.score,
                 completion_score=best_completion.score,
                 linking_attempts=len(linking_attempts),
@@ -490,6 +562,7 @@ async def _process_question(
         return QuestionRunOutcome(
             question_id=question_id,
             status="accepted",
+            model=config.model,
             linking_score=best_linking.score,
             completion_score=best_completion.score,
             linking_attempts=len(linking_attempts),
@@ -501,6 +574,7 @@ async def _process_question(
         return QuestionRunOutcome(
             question_id=question_id,
             status="failed",
+            model=config.model,
             linking_score=max((attempt.score for attempt in linking_attempts), default=None),
             completion_score=max((attempt.score for attempt in completion_attempts), default=None),
             linking_attempts=len(linking_attempts),
@@ -533,6 +607,7 @@ async def batch_generate_traces_async(
         output_dir = output_dir.with_name(output_dir.name + "_no_run_sql")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    previous_outcomes = _load_latest_outcomes(output_dir / "batch_outcomes.jsonl")
 
     plans_path = synthesis_dir / DEFAULT_PLANS_FILE
     db_env = DbEnvironment(db_metadata.load_or_create_db_metadata(datasets.BIRD_DB_TRAIN))
@@ -572,18 +647,21 @@ async def batch_generate_traces_async(
         return []
 
     logger.info(
-        "Batch start: %d questions | linking>=%.1f | completion>=%.1f | retries=%d | q_concurrency=%d | silence=%s",
+        "Batch: %d questions | linking>=%.1f | completion>=%.1f | retries=%d | q=%d | candidates=%d | silence=%s",
         len(resolved_question_ids),
         cfg.linking_score_threshold,
         cfg.completion_score_threshold,
         cfg.retry_candidates,
         cfg.question_concurrency,
+        cfg.candidate_concurrency,
         cfg.silence_worker_output,
     )
+    logger.info("Model=%s", cfg.model)
     logger.info("Input synthesis_dir=%s", synthesis_dir)
     logger.info("Output dir=%s", output_dir)
 
     semaphore = asyncio.Semaphore(max(1, cfg.question_concurrency))
+    candidate_semaphore = asyncio.Semaphore(max(1, cfg.candidate_concurrency))
     logs_dir = output_dir / "logs"
     logs_dir.mkdir(exist_ok=True)
     question_log_paths = {
@@ -593,7 +671,16 @@ async def batch_generate_traces_async(
 
     async def run_one(question_id: str) -> QuestionRunOutcome:
         log_path = question_log_paths[question_id]
+        previous = previous_outcomes.get(question_id, {})
+        if existing_outcome := _existing_rejected_outcome(
+            previous_outcomes=previous_outcomes, question_id=question_id, config=cfg
+        ):
+            if isinstance(previous_model := previous.get("model"), str):
+                existing_outcome.model = previous_model
+            return existing_outcome
         if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=cfg):
+            if isinstance(previous_model := previous.get("model"), str):
+                existing_outcome.model = previous_model
             if log_path.exists():
                 existing_outcome.log_path = str(log_path.relative_to(output_dir))
             return existing_outcome
@@ -602,7 +689,12 @@ async def batch_generate_traces_async(
             token = _TASK_STDOUT.set(log_file)
             try:
                 async with semaphore:
-                    outcome = await _process_question(env=env, question_id=question_id, config=cfg)
+                    outcome = await _process_question(
+                        env=env,
+                        question_id=question_id,
+                        config=cfg,
+                        candidate_semaphore=candidate_semaphore,
+                    )
                 outcome.log_path = str(log_path.relative_to(output_dir))
                 return outcome
             except BaseException:
@@ -635,6 +727,7 @@ async def batch_generate_traces_async(
             outcomes_by_question_id[question_id] = QuestionRunOutcome(
                 question_id=question_id,
                 status="cancelled",
+                model=cfg.model,
                 error="Cancelled after another question task failed.",
                 log_path=str(question_log_paths[question_id].relative_to(output_dir)),
             )
@@ -645,6 +738,7 @@ async def batch_generate_traces_async(
             outcomes_by_question_id[question_id] = QuestionRunOutcome(
                 question_id=question_id,
                 status="failed",
+                model=cfg.model,
                 error="".join(traceback.format_exception(error)),
                 log_path=str(question_log_paths[question_id].relative_to(output_dir)),
             )
@@ -760,6 +854,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="How many questions to process concurrently.",
     )
     parser.add_argument(
+        "--candidate-concurrency",
+        type=int,
+        default=12,
+        help="Maximum concurrent model workflows across all questions and retries.",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_LLM_MODEL,
+        help="OpenRouter model ID used for schema linking and SQL generation.",
+    )
+    parser.add_argument(
         "--no-schema-tools",
         "-S",
         action="store_false",
@@ -786,10 +891,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="skip_existing_complete",
         help="Re-run questions even if a complete output trace already exists.",
     )
+    parser.add_argument(
+        "--retry-rejected",
+        action="store_false",
+        dest="skip_rejected_outcomes",
+        help="Re-run questions whose latest batch outcome was rejected.",
+    )
     parser.set_defaults(
         enable_schema_tools=True,
         enable_run_sql=True,
         skip_existing_complete=True,
+        skip_rejected_outcomes=True,
         silence_worker_output=True,
     )
     return parser
@@ -805,9 +917,12 @@ def main() -> None:
         completion_score_threshold=args.completion_threshold,
         retry_candidates=max(0, args.retry_candidates),
         question_concurrency=max(1, args.question_concurrency),
+        candidate_concurrency=max(1, args.candidate_concurrency),
+        model=args.model,
         enable_schema_tools=args.enable_schema_tools,
         enable_run_sql=args.enable_run_sql,
         skip_existing_complete=args.skip_existing_complete,
+        skip_rejected_outcomes=args.skip_rejected_outcomes,
         silence_worker_output=args.silence_worker_output,
     )
 

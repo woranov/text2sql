@@ -11,6 +11,8 @@ from sqlslm.methods.envs import DbEnvironment, SemanticSearchEnvironment
 from sqlslm.methods.state import BaseCustomState, CustomState
 from sqlslm.methods.tools import AgentTool, AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
+DEFAULT_LLM_MODEL = "qwen/qwen3.5-397b-a17b"
+
 
 class Runtime:
     state: CustomState
@@ -31,6 +33,7 @@ class ConfigArgs:
     enable_db_env_for: list[datasets.BirdDatabaseName] | None = field(default_factory=list)
     enable_search_env: bool = False
     max_turns: int = 10
+    model: str = DEFAULT_LLM_MODEL
 
 
 @dataclass(kw_only=True)
@@ -41,6 +44,7 @@ class Config:
     db_env: DbEnvironment
     search_env: SemanticSearchEnvironment | None = None
     max_turns: int = 10
+    model: str = DEFAULT_LLM_MODEL
 
     @classmethod
     def from_args(cls: type[Self], args: ConfigArgs) -> Self:
@@ -74,4 +78,5 @@ class Config:
             db_env=db_env,
             search_env=search_env,
             max_turns=max_turns,
+            model=args.model,
         )

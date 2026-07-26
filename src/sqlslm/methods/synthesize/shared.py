@@ -460,7 +460,7 @@ _MACROS_STR = """\
 {{ row }}
 {% endfor -%}
 {%- endif -%}
-({{ query_data.get("results", []) | length }} out of {{ query_data.get("total", "unknown") }} total rows)
+({{ (query_data.get("results") or []) | length }} out of {{ query_data.get("total", "unknown") }} total rows)
 {%- endmacro %}
 
 {%- macro render_results_summary(summary) -%}
