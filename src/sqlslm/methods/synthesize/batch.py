@@ -63,6 +63,7 @@ class _TaskStdoutRouter:
 @dataclass(slots=True)
 class CandidateAttempt:
     label: str
+    model: str
     score: float
     results: StepResults | None
     error: str | None
@@ -90,10 +91,11 @@ class QuestionRunOutcome:
 class BatchConfig:
     linking_score_threshold: float = 80.0
     completion_score_threshold: float = 60.0
-    retry_candidates: int = 5
     question_concurrency: int = 1
     candidate_concurrency: int = 12
     model: str = DEFAULT_LLM_MODEL
+    fallback_models: tuple[str, ...] = ()
+    fallback_candidates: tuple[int, ...] = ()
     enable_schema_tools: bool = True
     enable_run_sql: bool = True
     skip_existing_complete: bool = True
@@ -274,6 +276,51 @@ async def _run_with_candidate_slot(
         return await candidate_factory()
 
 
+def _model_candidate_tiers(config: BatchConfig) -> tuple[tuple[str, int], ...]:
+    """Return the primary one-candidate tier followed by configured fallback tiers."""
+    if len(config.fallback_models) != len(config.fallback_candidates):
+        raise ValueError("--fallback-models and --fallback-candidates must have the same number of entries.")
+    if not config.model.strip() or any(not model.strip() for model in config.fallback_models):
+        raise ValueError("Model IDs must not be empty.")
+    if any(candidate_count < 1 for candidate_count in config.fallback_candidates):
+        raise ValueError("Each fallback candidate count must be at least 1.")
+
+    return ((config.model, 1), *zip(config.fallback_models, config.fallback_candidates, strict=True))
+
+
+async def _run_model_candidate_tiers(
+    *,
+    tiers: tuple[tuple[str, int], ...],
+    score_threshold: float,
+    question_id: str,
+    phase: str,
+    run_candidate: Callable[[str, int], Awaitable[CandidateAttempt]],
+) -> list[CandidateAttempt]:
+    """Advance when a model tier has no candidate meeting its phase score threshold."""
+    all_attempts: list[CandidateAttempt] = []
+
+    for tier_index, (model, candidate_count) in enumerate(tiers):
+        if tier_index:
+            logger.info(
+                "[%s] No %s candidate on the prior model reached %.2f; trying %d parallel candidate(s) on %s",
+                question_id,
+                phase,
+                score_threshold,
+                candidate_count,
+                model,
+            )
+
+        tier_attempts = await asyncio.gather(
+            *(run_candidate(model, attempt_idx) for attempt_idx in range(candidate_count))
+        )
+        all_attempts.extend(tier_attempts)
+        if any(attempt.results is not None and attempt.score >= score_threshold for attempt in tier_attempts):
+            return all_attempts
+
+    # Let _pick_best_attempt report all errors or select the best low-scoring last-tier result.
+    return all_attempts
+
+
 def _pick_best_attempt(attempts: list[CandidateAttempt], *, question_id: str, phase: str) -> CandidateAttempt:
     valid_attempts = [attempt for attempt in attempts if attempt.results is not None]
     if valid_attempts:
@@ -340,7 +387,7 @@ async def _run_linking_candidate(
     enable_run_sql: bool,
     model: str,
 ) -> CandidateAttempt:
-    label = f"linking-step-{step_idx}-cand-{attempt_idx}"
+    label = f"linking-step-{step_idx}-cand-{attempt_idx}[{model}]"
 
     try:
         store = InMemoryCheckpointStore(seed_results)
@@ -358,6 +405,7 @@ async def _run_linking_candidate(
 
         return CandidateAttempt(
             label=label,
+            model=model,
             score=_linking_score(results, step_idx=step_idx),
             results=results,
             error=None,
@@ -367,7 +415,7 @@ async def _run_linking_candidate(
         error = traceback.format_exc()
         logger.warning("[%s] Schema-linking candidate %s failed: %s", question_id, label, exc)
         print(f"Schema-linking candidate {label} failed.\n{error}", end="")
-        return CandidateAttempt(label=label, score=NEG_INF, results=None, error=error)
+        return CandidateAttempt(label=label, model=model, score=NEG_INF, results=None, error=error)
 
 
 async def _run_completion_candidate(
@@ -380,7 +428,7 @@ async def _run_completion_candidate(
     model: str,
     rerun_step0_linking_if_nonperfect: bool = False,
 ) -> CandidateAttempt:
-    label = f"completion-from-{start_step}-cand-{attempt_idx}"
+    label = f"completion-from-{start_step}-cand-{attempt_idx}[{model}]"
 
     try:
         working_seed = seed_results
@@ -411,6 +459,7 @@ async def _run_completion_candidate(
 
         return CandidateAttempt(
             label=label,
+            model=model,
             score=_completion_score(results),
             results=results,
             error=None,
@@ -420,7 +469,7 @@ async def _run_completion_candidate(
         error = traceback.format_exc()
         logger.warning("[%s] Completion candidate %s failed: %s", question_id, label, exc)
         print(f"Completion candidate {label} failed.\n{error}", end="")
-        return CandidateAttempt(label=label, score=NEG_INF, results=None, error=error)
+        return CandidateAttempt(label=label, model=model, score=NEG_INF, results=None, error=error)
 
 
 async def _process_question(
@@ -437,111 +486,69 @@ async def _process_question(
     completion_attempts: list[CandidateAttempt] = []
 
     try:
-        logger.info("[%s] Running initial schema-linking candidate", question_id)
-        initial_linking = await _run_with_candidate_slot(
-            candidate_semaphore,
-            lambda: _run_linking_candidate(
-                env=env,
-                question_id=question_id,
-                seed_results=None,
-                step_idx=0,
-                attempt_idx=0,
-                enable_schema_tools=config.enable_schema_tools,
-                enable_run_sql=config.enable_run_sql,
-                model=config.model,
+        model_tiers = _model_candidate_tiers(config)
+        logger.info("[%s] Running initial schema-linking candidate on %s", question_id, config.model)
+        linking_attempts = await _run_model_candidate_tiers(
+            tiers=model_tiers,
+            score_threshold=config.linking_score_threshold,
+            question_id=question_id,
+            phase="schema-linking",
+            run_candidate=lambda model, attempt_idx: _run_with_candidate_slot(
+                candidate_semaphore,
+                lambda model=model, attempt_idx=attempt_idx: _run_linking_candidate(
+                    env=env,
+                    question_id=question_id,
+                    seed_results=None,
+                    step_idx=0,
+                    attempt_idx=attempt_idx,
+                    enable_schema_tools=config.enable_schema_tools,
+                    enable_run_sql=config.enable_run_sql,
+                    model=model,
+                ),
             ),
         )
-        linking_attempts.append(initial_linking)
-
-        if initial_linking.score < config.linking_score_threshold:
-            logger.info(
-                "[%s] Initial linking score %.2f < %.2f; launching %d parallel retries",
-                question_id,
-                initial_linking.score,
-                config.linking_score_threshold,
-                config.retry_candidates,
-            )
-            extra_linking_attempts = await asyncio.gather(
-                *[
-                    _run_with_candidate_slot(
-                        candidate_semaphore,
-                        lambda: _run_linking_candidate(
-                            env=env,
-                            question_id=question_id,
-                            seed_results=None,
-                            step_idx=0,
-                            attempt_idx=i,
-                            enable_schema_tools=config.enable_schema_tools,
-                            enable_run_sql=config.enable_run_sql,
-                            model=config.model,
-                        ),
-                    )
-                    for i in range(1, config.retry_candidates + 1)
-                ]
-            )
-            linking_attempts.extend(extra_linking_attempts)
 
         best_linking = _pick_best_attempt(linking_attempts, question_id=question_id, phase="schema-linking")
         assert best_linking.results is not None
         best_linking_results = best_linking.results
 
         logger.info(
-            "[%s] Selected linking candidate %s with score %.2f",
+            "[%s] Selected linking candidate %s on %s with score %.2f",
             question_id,
             best_linking.label,
+            best_linking.model,
             best_linking.score,
         )
 
-        logger.info("[%s] Running initial full-trace completion candidate", question_id)
-        initial_completion = await _run_with_candidate_slot(
-            candidate_semaphore,
-            lambda: _run_completion_candidate(
-                env=env,
-                question_id=question_id,
-                seed_results=best_linking_results,
-                start_step=0,
-                attempt_idx=0,
-                model=config.model,
+        logger.info("[%s] Running initial full-trace completion candidate on %s", question_id, config.model)
+        should_relink_fallback_completion = _linking_score(best_linking_results, step_idx=0) < 100.0
+        completion_attempts = await _run_model_candidate_tiers(
+            tiers=model_tiers,
+            score_threshold=config.completion_score_threshold,
+            question_id=question_id,
+            phase="full-completion",
+            run_candidate=lambda model, attempt_idx: _run_with_candidate_slot(
+                candidate_semaphore,
+                lambda model=model, attempt_idx=attempt_idx: _run_completion_candidate(
+                    env=env,
+                    question_id=question_id,
+                    seed_results=best_linking_results,
+                    start_step=0,
+                    attempt_idx=attempt_idx,
+                    model=model,
+                    rerun_step0_linking_if_nonperfect=(should_relink_fallback_completion and model != config.model),
+                ),
             ),
         )
-        completion_attempts.append(initial_completion)
-
-        if initial_completion.score < config.completion_score_threshold:
-            should_rerun_step0_linking = _linking_score(best_linking_results, step_idx=0) < 100.0
-            logger.info(
-                "[%s] Initial completion score %.2f < %.2f; launching %d parallel retries%s",
-                question_id,
-                initial_completion.score,
-                config.completion_score_threshold,
-                config.retry_candidates,
-                " with step-0 relinking" if should_rerun_step0_linking else "",
-            )
-            extra_completion_attempts = await asyncio.gather(
-                *[
-                    _run_with_candidate_slot(
-                        candidate_semaphore,
-                        lambda: _run_completion_candidate(
-                            env=env,
-                            question_id=question_id,
-                            seed_results=best_linking_results,
-                            start_step=0,
-                            attempt_idx=i,
-                            model=config.model,
-                            rerun_step0_linking_if_nonperfect=should_rerun_step0_linking,
-                        ),
-                    )
-                    for i in range(1, config.retry_candidates + 1)
-                ]
-            )
-            completion_attempts.extend(extra_completion_attempts)
 
         best_completion = _pick_best_attempt(completion_attempts, question_id=question_id, phase="full-completion")
         assert best_completion.results is not None
 
         logger.info(
-            "[%s] Selected completion candidate %s with score %.2f",
+            "[%s] Selected completion candidate %s on %s with score %.2f",
             question_id,
             best_completion.label,
+            best_completion.model,
             best_completion.score,
         )
 
@@ -550,7 +557,7 @@ async def _process_question(
             return QuestionRunOutcome(
                 question_id=question_id,
                 status="rejected",
-                model=config.model,
+                model=best_completion.model,
                 linking_score=best_linking.score,
                 completion_score=best_completion.score,
                 linking_attempts=len(linking_attempts),
@@ -563,7 +570,7 @@ async def _process_question(
         return QuestionRunOutcome(
             question_id=question_id,
             status="accepted",
-            model=config.model,
+            model=best_completion.model,
             linking_score=best_linking.score,
             completion_score=best_completion.score,
             linking_attempts=len(linking_attempts),
@@ -597,6 +604,7 @@ async def batch_generate_traces_async(
     config: BatchConfig | None = None,
 ) -> list[QuestionRunOutcome]:
     cfg = config or BatchConfig()
+    _model_candidate_tiers(cfg)
 
     synthesis_dir = synthesis_dir.resolve()
 
@@ -648,16 +656,18 @@ async def batch_generate_traces_async(
         return []
 
     logger.info(
-        "Batch: %d questions | linking>=%.1f | completion>=%.1f | retries=%d | q=%d | candidates=%d | silence=%s",
+        "Batch: %d questions | linking>=%.1f | completion>=%.1f | q=%d | candidates=%d | silence=%s",
         len(resolved_question_ids),
         cfg.linking_score_threshold,
         cfg.completion_score_threshold,
-        cfg.retry_candidates,
         cfg.question_concurrency,
         cfg.candidate_concurrency,
         cfg.silence_worker_output,
     )
-    logger.info("Model=%s", cfg.model)
+    logger.info(
+        "Model tiers=%s",
+        " -> ".join(f"{model} x{candidate_count}" for model, candidate_count in _model_candidate_tiers(cfg)),
+    )
     logger.info("Input synthesis_dir=%s", synthesis_dir)
     logger.info("Output dir=%s", output_dir)
 
@@ -818,7 +828,7 @@ def batch_generate_traces(
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Batch trace generation with retry + parallel candidates")
+    parser = argparse.ArgumentParser(description="Batch trace generation with model fallback tiers")
     parser.add_argument(
         "--synthesis-dir",
         type=Path,
@@ -855,20 +865,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--linking-threshold",
         type=float,
         default=80.0,
-        help="Minimum schema-linking score to avoid parallel retries.",
+        help="Minimum schema-linking score to stop advancing through fallback model tiers.",
     )
     parser.add_argument(
         "--completion-threshold",
         type=float,
         default=60.0,  # 20 (valid SQL) + 40 (lenient match)
-        help="Minimum full-completion score to avoid parallel retries.",
+        help="Minimum full-completion score to stop advancing through fallback model tiers.",
     )
-    parser.add_argument(
-        "--retry-candidates",
-        type=int,
-        default=5,
-        help="Number of parallel retry candidates when a stage is below threshold.",
-    )
+
     parser.add_argument(
         "--question-concurrency",
         type=int,
@@ -884,7 +889,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=DEFAULT_LLM_MODEL,
-        help="OpenRouter model ID used for schema linking and SQL generation.",
+        help="Primary OpenRouter model ID used for schema linking and SQL generation.",
+    )
+    parser.add_argument(
+        "--fallback-models",
+        nargs="+",
+        default=(),
+        metavar="MODEL",
+        help="Ordered fallback model IDs, used when no prior-tier candidate reaches its phase score threshold.",
+    )
+    parser.add_argument(
+        "--fallback-candidates",
+        nargs="+",
+        type=int,
+        default=(),
+        metavar="COUNT",
+        help="Parallel candidate count for each corresponding --fallback-models tier.",
     )
     parser.add_argument(
         "--no-schema-tools",
@@ -937,16 +957,22 @@ def main() -> None:
     cfg = BatchConfig(
         linking_score_threshold=args.linking_threshold,
         completion_score_threshold=args.completion_threshold,
-        retry_candidates=max(0, args.retry_candidates),
         question_concurrency=max(1, args.question_concurrency),
         candidate_concurrency=max(1, args.candidate_concurrency),
         model=args.model,
+        fallback_models=tuple(args.fallback_models),
+        fallback_candidates=tuple(args.fallback_candidates),
         enable_schema_tools=args.enable_schema_tools,
         enable_run_sql=args.enable_run_sql,
         skip_existing_complete=args.skip_existing_complete,
         skip_rejected_outcomes=args.skip_rejected_outcomes,
         silence_worker_output=args.silence_worker_output,
     )
+
+    try:
+        _model_candidate_tiers(cfg)
+    except ValueError as exc:
+        _build_arg_parser().error(str(exc))
 
     outcomes = batch_generate_traces(
         synthesis_dir=args.synthesis_dir,
