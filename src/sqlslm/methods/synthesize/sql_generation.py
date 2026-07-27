@@ -13,6 +13,7 @@ import dotenv
 from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain.agents.middleware.types import ModelRequest, dynamic_prompt
 from langchain.messages import (
     AnyMessage,
@@ -494,6 +495,7 @@ def create_sql_agent(config: Config) -> AgentT:
                     db_env=config.db_env,
                     qualify_columns=False,
                 ),
+                ModelCallLimitMiddleware(thread_limit=20, exit_behavior="error"),
                 ConsecutiveErrorLimitMiddleware[SqlGenerationState](limit=4),  # pyright: ignore[reportInvalidTypeArguments]
             ],
         ),

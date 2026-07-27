@@ -18,6 +18,7 @@ from typing import Any, Literal, TextIO
 
 import dotenv
 import httpx
+from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
@@ -362,7 +363,7 @@ async def _run_linking_candidate(
             error=None,
         )
 
-    except (ConsecutiveModelErrorLimitExceeded, httpx.HTTPError) as exc:
+    except (ConsecutiveModelErrorLimitExceeded, ModelCallLimitExceededError, httpx.HTTPError) as exc:
         error = traceback.format_exc()
         logger.warning("[%s] Schema-linking candidate %s failed: %s", question_id, label, exc)
         print(f"Schema-linking candidate {label} failed.\n{error}", end="")
@@ -415,7 +416,7 @@ async def _run_completion_candidate(
             error=None,
         )
 
-    except (ConsecutiveModelErrorLimitExceeded, httpx.HTTPError) as exc:
+    except (ConsecutiveModelErrorLimitExceeded, ModelCallLimitExceededError, httpx.HTTPError) as exc:
         error = traceback.format_exc()
         logger.warning("[%s] Completion candidate %s failed: %s", question_id, label, exc)
         print(f"Completion candidate {label} failed.\n{error}", end="")
@@ -708,27 +709,44 @@ async def batch_generate_traces_async(
         for question_id in resolved_question_ids
     }
 
+    interrupted_error: asyncio.CancelledError | None = None
+    failures: list[tuple[str, BaseException]] = []
     with _route_task_stdout(silence_fallback=cfg.silence_worker_output):
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            failures = [
+                (tasks[task], error) for task in done if not task.cancelled() if (error := task.exception()) is not None
+            ]
+        except asyncio.CancelledError as exc:
+            # Ctrl-C cancels this coordinator task. Finish collecting task state
+            # and persist it before propagating the interruption to the caller.
+            interrupted_error = exc
+            done = {task for task in tasks if task.done()}
+            pending = set(tasks) - done
+            logger.warning(
+                "Interrupted; cancelling %d pending question task(s) before persisting outcomes", len(pending)
+            )
 
-        failures = [
-            (tasks[task], error) for task in done if not task.cancelled() if (error := task.exception()) is not None
-        ]
-
-        if failures:
-            logger.error("Cancelling %d pending question task(s) after the first batch error", len(pending))
+        if failures or interrupted_error is not None:
+            reason = "batch interruption" if interrupted_error is not None else "another question task failed"
+            logger.error("Cancelling %d pending question task(s) after %s", len(pending), reason)
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
 
     outcomes_by_question_id: dict[str, QuestionRunOutcome] = {}
+    cancellation_error = (
+        "Cancelled after keyboard interruption."
+        if interrupted_error is not None
+        else "Cancelled after another question task failed."
+    )
     for task, question_id in tasks.items():
         if task.cancelled():
             outcomes_by_question_id[question_id] = QuestionRunOutcome(
                 question_id=question_id,
                 status="cancelled",
                 model=cfg.model,
-                error="Cancelled after another question task failed.",
+                error=cancellation_error,
                 log_path=str(question_log_paths[question_id].relative_to(output_dir)),
             )
             continue
@@ -763,6 +781,10 @@ async def batch_generate_traces_async(
         failed_count,
         cancelled_count,
     )
+
+    if interrupted_error is not None:
+        logger.warning("Batch interrupted; persisted outcomes to %s", output_dir / "batch_outcomes.jsonl")
+        raise interrupted_error
 
     if failures:
         failed_ids = ", ".join(question_id for question_id, _ in failures)
