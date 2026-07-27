@@ -295,9 +295,16 @@ async def _run_model_candidate_tiers(
     question_id: str,
     phase: str,
     run_candidate: Callable[[str, int], Awaitable[CandidateAttempt]],
-) -> list[CandidateAttempt]:
-    """Advance when a model tier has no candidate meeting its phase score threshold."""
+) -> tuple[list[CandidateAttempt], list[CandidateAttempt]]:
+    """Advance when a model tier has no candidate meeting its phase score threshold.
+
+    The selected tier is the latest one that produced a usable trace. This
+    ensures a fallback model is actually preferred over the lower-scoring model
+    that triggered it, while retaining an earlier result if a fallback tier
+    entirely errors.
+    """
     all_attempts: list[CandidateAttempt] = []
+    selected_tier_attempts: list[CandidateAttempt] = []
 
     for tier_index, (model, candidate_count) in enumerate(tiers):
         if tier_index:
@@ -314,11 +321,14 @@ async def _run_model_candidate_tiers(
             *(run_candidate(model, attempt_idx) for attempt_idx in range(candidate_count))
         )
         all_attempts.extend(tier_attempts)
+        if any(attempt.results is not None for attempt in tier_attempts):
+            selected_tier_attempts = tier_attempts
         if any(attempt.results is not None and attempt.score >= score_threshold for attempt in tier_attempts):
-            return all_attempts
+            return all_attempts, selected_tier_attempts
 
-    # Let _pick_best_attempt report all errors or select the best low-scoring last-tier result.
-    return all_attempts
+    # If all candidates error, retain all attempts so _pick_best_attempt can
+    # include their error details in AllCandidatesFailedError.
+    return all_attempts, selected_tier_attempts or all_attempts
 
 
 def _pick_best_attempt(attempts: list[CandidateAttempt], *, question_id: str, phase: str) -> CandidateAttempt:
@@ -488,7 +498,7 @@ async def _process_question(
     try:
         model_tiers = _model_candidate_tiers(config)
         logger.info("[%s] Running initial schema-linking candidate on %s", question_id, config.model)
-        linking_attempts = await _run_model_candidate_tiers(
+        linking_attempts, linking_selection_attempts = await _run_model_candidate_tiers(
             tiers=model_tiers,
             score_threshold=config.linking_score_threshold,
             question_id=question_id,
@@ -508,7 +518,7 @@ async def _process_question(
             ),
         )
 
-        best_linking = _pick_best_attempt(linking_attempts, question_id=question_id, phase="schema-linking")
+        best_linking = _pick_best_attempt(linking_selection_attempts, question_id=question_id, phase="schema-linking")
         assert best_linking.results is not None
         best_linking_results = best_linking.results
 
@@ -522,7 +532,7 @@ async def _process_question(
 
         logger.info("[%s] Running initial full-trace completion candidate on %s", question_id, config.model)
         should_relink_fallback_completion = _linking_score(best_linking_results, step_idx=0) < 100.0
-        completion_attempts = await _run_model_candidate_tiers(
+        completion_attempts, completion_selection_attempts = await _run_model_candidate_tiers(
             tiers=model_tiers,
             score_threshold=config.completion_score_threshold,
             question_id=question_id,
@@ -541,7 +551,9 @@ async def _process_question(
             ),
         )
 
-        best_completion = _pick_best_attempt(completion_attempts, question_id=question_id, phase="full-completion")
+        best_completion = _pick_best_attempt(
+            completion_selection_attempts, question_id=question_id, phase="full-completion"
+        )
         assert best_completion.results is not None
 
         logger.info(
