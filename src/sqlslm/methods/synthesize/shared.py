@@ -87,6 +87,10 @@ RE_REASONING = re.compile(
     r"<reasoning\b[^>]*>(.*?)(?:</reasoning>|$)",
     re.DOTALL | re.IGNORECASE,
 )
+RE_WARNING_PREFILL = re.compile(
+    r"```\s*(<reasoning\b[^>]*>.*?</reasoning>)\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
@@ -119,10 +123,61 @@ def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
     return cleaned_text
 
 
+def _warning_prefill_content(warning: AnyMessage) -> str | None:
+    """Extract the reasoning prefix that a prefill warning asked the model to repeat."""
+    match = RE_WARNING_PREFILL.search(warning.text)
+    if match is None:
+        return None
+
+    return cleanup_message(match.group(1), wrap_in_reasoning_tags=False)
+
+
+def _normalize_reasoning_line(line: str) -> str:
+    return " ".join(line.split())
+
+
+def _strip_repeated_prefill(message: AnyMessage, prefill: str) -> AnyMessage:
+    """Remove only the fixed plan/objective prefix from a repeated warning prefill."""
+    reasoning = cleanup_message(message.text, wrap_in_reasoning_tags=False)
+    prefill_lines = prefill.splitlines()
+    reasoning_lines = reasoning.splitlines()
+
+    # Warning-prefill text accumulates the preceding reasoning. Only the initial
+    # plan/objective header is synthetic; the remainder belongs to this turn.
+    try:
+        objective_line = next(
+            i for i, line in enumerate(prefill_lines) if _normalize_reasoning_line(line).startswith("Objective:")
+        )
+    except StopIteration:
+        return message
+    prefill_lines = prefill_lines[: objective_line + 1]
+
+    common_line_count = 0
+    for expected, actual in zip(prefill_lines, reasoning_lines, strict=False):
+        if _normalize_reasoning_line(expected) != _normalize_reasoning_line(actual):
+            break
+        common_line_count += 1
+
+    copied_prefix = "\n".join(reasoning_lines[:common_line_count]).strip()
+    if common_line_count != len(prefill_lines) or len(copied_prefix) < 100:
+        return message
+
+    remaining = "\n".join(reasoning_lines[common_line_count:]).strip()
+    if not remaining:
+        return message
+
+    return message.model_copy(update={"content": f"<reasoning>\n{remaining}\n</reasoning>"})
+
+
 TERMINAL_TOOLS = frozenset({"note_columns", "submit_sql"})
 
 
-def cleanup_trace(messages: Sequence[AnyMessage], terminal_tools: Collection[str] = TERMINAL_TOOLS) -> list[AnyMessage]:
+def cleanup_trace(
+    messages: Sequence[AnyMessage],
+    terminal_tools: Collection[str] = TERMINAL_TOOLS,
+    *,
+    preserve_initial_warning_prefill: bool = True,
+) -> list[AnyMessage]:
     out: list[AnyMessage] = []
 
     for m in messages:
@@ -155,14 +210,27 @@ def cleanup_trace(messages: Sequence[AnyMessage], terminal_tools: Collection[str
 
     out = list(reversed(out_reversed))
 
-    for i, m in reversed(list(enumerate(out[:]))):
-        # if not isinstance(m, ToolMessage):
-        #     continue
-        # if not TEMP_WARNING_CHECK(m):
-        #     continue
+    active_prefill: str | None = None
+    preserve_next_ai_prefill = False
+    has_retained_ai = False
+    for i, m in enumerate(out):
+        next_is_warning = i + 1 < len(out) and TEMP_WARNING_CHECK(out[i + 1])
+        if TEMP_WARNING_CHECK(m) and m.name == TEMP_WARNING_MAKE("prefill"):
+            active_prefill = _warning_prefill_content(m)
+            # Preserve a prefill only when it becomes the first assistant turn
+            # in the assembled trajectory. Every later stage prompt is removed.
+            preserve_next_ai_prefill = preserve_initial_warning_prefill and not has_retained_ai
+        elif m.type == "ai":
+            if active_prefill is not None:
+                if preserve_next_ai_prefill:
+                    preserve_next_ai_prefill = False
+                else:
+                    out[i] = _strip_repeated_prefill(m, active_prefill)
+            if not next_is_warning:
+                has_retained_ai = True
 
-        #  and m.text.strip().startswith("Error:")
-        if m.type == "tool" and m.status == "error" or TEMP_WARNING_CHECK(m):
+    for i, m in reversed(list(enumerate(out[:]))):
+        if ((m.type == "tool" and m.status == "error") or TEMP_WARNING_CHECK(m)) and i > 0:
             out.pop(i)
             out.pop(i - 1)
 
@@ -609,16 +677,35 @@ def persist_results(results: StepResults, synthesis_dir: Path) -> Path:
 
 
 def assemble_final_trace(results: StepResults) -> list[AnyMessage]:
+    """Stitch stages into one continuous agent trajectory without stage prompts."""
     out = list[AnyMessage]()
     final_sql: str | None = None
 
     for step_result in results.step_results:
-        if out:
-            out.pop()
-
         assert step_result.sql_trace is not None
-        out.extend(cleanup_trace(step_result.linking_trace.messages)[:-1])
-        out.extend(cleanup_trace(step_result.sql_trace.messages))
+        is_initial_trace = not out
+        linking_messages = cleanup_trace(
+            step_result.linking_trace.messages,
+            preserve_initial_warning_prefill=is_initial_trace,
+        )
+        sql_messages = cleanup_trace(
+            step_result.sql_trace.messages,
+            preserve_initial_warning_prefill=False,
+        )
+        assert linking_messages and linking_messages[0].type == "human"
+        assert sql_messages and sql_messages[0].type == "human"
+
+        if out:
+            # The prior SQL trace ends with its submission reasoning. The next
+            # linking/SQL pair resumes from its tool context instead.
+            out.pop()
+            out.extend(linking_messages[1:-1])
+        else:
+            # Keep only the initial question-bearing prompt, never the prompts
+            # injected internally at later decomposition stages.
+            out.extend(linking_messages[:-1])
+
+        out.extend(sql_messages[1:])
         final_sql = step_result.sql_trace.final_sql
 
     assert final_sql is not None
