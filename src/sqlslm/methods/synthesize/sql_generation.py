@@ -28,7 +28,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from sqlslm import db_utils, models
-from sqlslm.methods.config import DEFAULT_LLM_MODEL, Config
+from sqlslm.methods.config import DEFAULT_LLM_MODEL, Config, resolve_thinking_sampling_defaults
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.synthesize.grading import SqlGrader
 from sqlslm.methods.tools import AgentToolkit, RunSQLTool
@@ -460,30 +460,32 @@ def system_prompt_middleware(request: ModelRequest[MiddlewareContext]) -> str:
     return prompt
 
 
-llm = ChatOpenRouter(
-    # model="qwen/qwen3.5-9b",e
-    # model="qwen/qwen3.5-27b",
-    model="qwen/qwen3.5-397b-a17b",
-    # model="qwen/qwen3.5-122b-a10b",
-    base_url="https://openrouter.ai/api/v1",
-    api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
-    temperature=0.7,
-    top_p=0.8,
-    presence_penalty=1.5,
-    model_kwargs=dict(
-        repetition_penalty=1.0,
-        top_k=20,
-    ),
-    openrouter_provider={"require_parameters": True},
-    reasoning={"enabled": True, "effort": "medium", "exclude": False},
-)
+def _create_model(config: Config) -> ChatOpenRouter:
+    # SQL construction uses the precise-thinking defaults. Preserve the existing
+    # non-zero penalty to discourage overly repetitive Qwen reasoning.
+    sampling = resolve_thinking_sampling_defaults(config.model, task="precise", presence_penalty=1.5)
+    return ChatOpenRouter(
+        model=config.model,
+        base_url="https://openrouter.ai/api/v1",
+        api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
+        temperature=sampling.temperature,
+        top_p=sampling.top_p,
+        presence_penalty=sampling.presence_penalty,
+        model_kwargs={
+            "repetition_penalty": sampling.repetition_penalty,
+            "top_k": sampling.top_k,
+            "min_p": sampling.min_p,
+        },
+        openrouter_provider={"require_parameters": True},
+        reasoning={"enabled": True, "effort": "medium", "exclude": False},
+    )
 
 
 def create_sql_agent(config: Config) -> AgentT:
     return cast(
         AgentT,
         create_agent(  # pyright: ignore[reportCallIssue]
-            model=llm.model_copy(update={"model_name": config.model}),
+            model=_create_model(config),
             tools=config.tools.get_tools(),
             state_schema=SqlGenerationState,
             context_schema=MiddlewareContext,

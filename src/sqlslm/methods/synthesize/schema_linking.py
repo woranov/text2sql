@@ -30,7 +30,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from sqlslm import models, optimize_sql
-from sqlslm.methods.config import DEFAULT_LLM_MODEL, Config
+from sqlslm.methods.config import DEFAULT_LLM_MODEL, Config, resolve_thinking_sampling_defaults
 from sqlslm.methods.db_schema import canonicalize_identifier, get_basic_schema_info, get_detailed_schema_info
 from sqlslm.methods.tools import AgentTool, AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
@@ -382,25 +382,25 @@ async def run_sql_tool_callback(tool_name: str, data: dict[str, Any], *, runtime
         runtime.state["used_in_sql_columns"].update(used_cols)
 
 
-# temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0
-# temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0
-llm = ChatOpenRouter(
-    # model="qwen/qwen3.5-9b",e
-    # model="qwen/qwen3.5-27b",
-    model="qwen/qwen3.5-397b-a17b",
-    # model="qwen/qwen3.5-122b-a10b",
-    base_url="https://openrouter.ai/api/v1",
-    api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
-    temperature=0.6,
-    top_p=0.95,
-    presence_penalty=0.5,
-    model_kwargs=dict(
-        repetition_penalty=1.0,
-        top_k=20,
-    ),
-    openrouter_provider={"require_parameters": True},
-    reasoning={"enabled": True, "effort": "medium", "exclude": False},
-)
+def _create_model(config: Config) -> ChatOpenRouter:
+    # Keep the non-zero penalty used by the existing linking synthesis setup to
+    # curb repetitive Qwen reasoning, even where the provider default is zero.
+    sampling = resolve_thinking_sampling_defaults(config.model, task="precise", presence_penalty=0.5)
+    return ChatOpenRouter(
+        model=config.model,
+        base_url="https://openrouter.ai/api/v1",
+        api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
+        temperature=sampling.temperature,
+        top_p=sampling.top_p,
+        presence_penalty=sampling.presence_penalty,
+        model_kwargs={
+            "repetition_penalty": sampling.repetition_penalty,
+            "top_k": sampling.top_k,
+            "min_p": sampling.min_p,
+        },
+        openrouter_provider={"require_parameters": True},
+        reasoning={"enabled": True, "effort": "medium", "exclude": False},
+    )
 
 
 type AgentT = CompiledStateGraph[Any, MiddlewareContext, SchemaLinkingState, SchemaLinkingState]
@@ -476,7 +476,7 @@ def create_sql_agent(config: Config) -> AgentT:
     return cast(
         AgentT,
         create_agent(  # pyright: ignore[reportCallIssue]
-            model=llm.model_copy(update={"model_name": config.model}),
+            model=_create_model(config),
             tools=config.tools.get_tools(),
             state_schema=SchemaLinkingState,
             context_schema=MiddlewareContext,

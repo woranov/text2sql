@@ -1,5 +1,5 @@
 import collections
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Self, TypeVar
 
 from langchain.tools import BaseTool
@@ -12,6 +12,43 @@ from sqlslm.methods.state import BaseCustomState, CustomState
 from sqlslm.methods.tools import AgentTool, AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 DEFAULT_LLM_MODEL = "qwen/qwen3.5-397b-a17b"
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSamplingDefaults:
+    temperature: float
+    top_p: float
+    top_k: int
+    min_p: float
+    presence_penalty: float
+    repetition_penalty: float = 1.0
+
+
+_QWEN_3_5_THINKING_GENERAL_DEFAULTS: dict[str, ModelSamplingDefaults] = {
+    "qwen/qwen3.5-397b-a17b": ModelSamplingDefaults(0.6, 0.95, 20, 0.0, 0.0),
+    "qwen/qwen3.5-122b-a10b": ModelSamplingDefaults(1.0, 0.95, 20, 0.0, 1.5),
+    "qwen/qwen3.5-27b": ModelSamplingDefaults(1.0, 0.95, 20, 0.0, 1.5),
+}
+_QWEN_3_5_THINKING_PRECISE_DEFAULTS: dict[str, ModelSamplingDefaults] = {
+    "qwen/qwen3.5-397b-a17b": ModelSamplingDefaults(0.6, 0.95, 20, 0.0, 0.0),
+    "qwen/qwen3.5-122b-a10b": ModelSamplingDefaults(0.6, 0.95, 20, 0.0, 0.0),
+    "qwen/qwen3.5-27b": ModelSamplingDefaults(0.6, 0.95, 20, 0.0, 0.0),
+}
+_DEFAULT_THINKING_SAMPLING = ModelSamplingDefaults(0.6, 0.95, 20, 0.0, 1.5)
+
+
+def resolve_thinking_sampling_defaults(
+    model: str,
+    *,
+    task: Literal["general", "precise"],
+    presence_penalty: float | None = None,
+) -> ModelSamplingDefaults:
+    """Resolve Qwen 3.5 thinking defaults, with a synthesis-specific penalty override."""
+    defaults_by_model = (
+        _QWEN_3_5_THINKING_GENERAL_DEFAULTS if task == "general" else _QWEN_3_5_THINKING_PRECISE_DEFAULTS
+    )
+    defaults = defaults_by_model.get(model, _DEFAULT_THINKING_SAMPLING)
+    return replace(defaults, presence_penalty=presence_penalty) if presence_penalty is not None else defaults
 
 
 class Runtime:
