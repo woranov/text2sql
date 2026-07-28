@@ -328,9 +328,15 @@ class LiveCleanupMiddleware[StateT: AgentState](AgentMiddleware[StateT, Middlewa
             if not ai_message.text.strip().startswith(prefill_check.strip()):
                 warning_message = HumanMessage(
                     content=(
-                        f"**System Error:** You did not follow the system instructions in your last message. "
-                        f"To fix this, as prescribed, repeat at the start of your next message EXACTLY:\n"
-                        f"```\n{prefill_content}\n```\n"
+                        "**System Error:** You did not follow the required prefix in your last message. "
+                        "Your next assistant message must start with the exact required prefix below.\n\n"
+                        "- `BEGIN REQUIRED PREFIX` and `END REQUIRED PREFIX` are delimiters only; "
+                        "do not reproduce them.\n"
+                        "- Do not wrap the required prefix in an additional Markdown code fence.\n"
+                        "- Immediately after the required prefix, make the appropriate structured tool call "
+                        "in the same assistant response. Do not add a second `<reasoning>` block "
+                        "before that tool call.\n\n"
+                        f"BEGIN REQUIRED PREFIX\n{prefill_content}\nEND REQUIRED PREFIX"
                     ),
                     name=TEMP_WARNING_MAKE("prefill"),
                 )
