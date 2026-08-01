@@ -460,14 +460,20 @@ def system_prompt_middleware(request: ModelRequest[MiddlewareContext]) -> str:
     return prompt
 
 
-def _create_model(config: Config) -> ChatOpenRouter:
+# `ChatOpenRouter` forwards this value to the OpenRouter SDK as milliseconds.
+MODEL_REQUEST_TIMEOUT_MS = 60_000
+
+
+@cache
+def _model_template(model: str) -> ChatOpenRouter:
     # SQL construction uses the precise-thinking defaults. Preserve the existing
     # non-zero penalty to discourage overly repetitive Qwen reasoning.
-    sampling = resolve_thinking_sampling_defaults(config.model, task="precise", presence_penalty=1.5)
+    sampling = resolve_thinking_sampling_defaults(model, task="precise", presence_penalty=1.5)
     return ChatOpenRouter(
-        model=config.model,
+        model=model,
         base_url="https://openrouter.ai/api/v1",
         api_key=os.getenv("OPENROUTER_API_KEY"),  # pyright: ignore[reportArgumentType]
+        timeout=MODEL_REQUEST_TIMEOUT_MS,
         temperature=sampling.temperature,
         top_p=sampling.top_p,
         presence_penalty=sampling.presence_penalty,
@@ -479,6 +485,12 @@ def _create_model(config: Config) -> ChatOpenRouter:
         openrouter_provider={"require_parameters": True},
         reasoning={"enabled": True, "effort": "medium", "exclude": False},
     )
+
+
+def _create_model(config: Config) -> ChatOpenRouter:
+    # `create_agent` may bind tools per agent; keep that wrapper isolated while
+    # sharing the cached OpenRouter client and its connection pool.
+    return _model_template(config.model).model_copy()
 
 
 def create_sql_agent(config: Config) -> AgentT:
@@ -498,7 +510,7 @@ def create_sql_agent(config: Config) -> AgentT:
                     qualify_columns=False,
                 ),
                 ModelCallLimitMiddleware(thread_limit=20, exit_behavior="error"),
-                ConsecutiveErrorLimitMiddleware[SqlGenerationState](limit=4),  # pyright: ignore[reportInvalidTypeArguments]
+                ConsecutiveErrorLimitMiddleware[SqlGenerationState](limit=5),  # pyright: ignore[reportInvalidTypeArguments]
             ],
         ),
     )
