@@ -12,7 +12,7 @@ import traceback
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -631,7 +631,8 @@ async def batch_generate_traces_async(
     previous_outcomes = _load_latest_outcomes(output_dir / "batch_outcomes.jsonl")
 
     plans_path = synthesis_dir / DEFAULT_PLANS_FILE
-    db_env = DbEnvironment(db_metadata.load_or_create_db_metadata(datasets.BIRD_DB_TRAIN))
+    bird_db_infos = db_metadata.load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
+    db_env = DbEnvironment(bird_db_infos)
     search_env = SemanticSearchEnvironment()
     query_plans = [QueryPlan.model_validate_json(line) for line in plans_path.read_text().splitlines()]
     query_plans = [plan for plan in query_plans if len(plan.steps) <= 4]
@@ -712,12 +713,20 @@ async def batch_generate_traces_async(
             token = _TASK_STDOUT.set(log_file)
             try:
                 async with semaphore:
-                    outcome = await _process_question(
-                        env=env,
-                        question_id=question_id,
-                        config=cfg,
-                        candidate_semaphore=candidate_semaphore,
-                    )
+                    # BIRD batches span many unrelated databases. Share a
+                    # high-performance pool among this question's parallel
+                    # candidates, then release it before moving on.
+                    question_db_env = DbEnvironment(bird_db_infos)
+                    question_env = replace(env, db_env=question_db_env)
+                    try:
+                        outcome = await _process_question(
+                            env=question_env,
+                            question_id=question_id,
+                            config=cfg,
+                            candidate_semaphore=candidate_semaphore,
+                        )
+                    finally:
+                        question_db_env.close()
                 outcome.log_path = str(log_path.relative_to(output_dir))
                 return outcome
             except BaseException:
