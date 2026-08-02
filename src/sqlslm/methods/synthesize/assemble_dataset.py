@@ -14,6 +14,7 @@ from langchain_core.messages import convert_to_openai_messages
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
+from sqlslm.methods.tools import AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 from .schemas import StepResults
 from .shared import assemble_final_trace, trace_path
@@ -157,8 +158,23 @@ def _normalize_tool_call_arguments(messages: list[dict[str, Any]]) -> None:
             function["arguments"] = parsed_arguments
 
 
-def _token_count(tokenizer: Any, messages: list[dict[str, Any]]) -> int:
-    encoded = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False)
+def _tool_schemas(*, enable_schema_tools: bool, enable_run_sql: bool) -> list[dict[str, Any]]:
+    tool_types = []
+    if enable_schema_tools:
+        tool_types.extend([SearchTool, GetColumnInfoTool])
+    if enable_run_sql:
+        tool_types.append(RunSQLTool)
+
+    return [tool.schema for tool in AgentToolkit(tool_types).get_simple_tools()]
+
+
+def _token_count(tokenizer: Any, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    encoded = tokenizer.apply_chat_template(
+        messages,
+        tools=tools,
+        tokenize=True,
+        add_generation_prompt=False,
+    )
     token_ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
     return len(cast(Sequence[Any], token_ids))
 
@@ -174,6 +190,7 @@ def _assemble_rows(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rows: list[dict[str, Any]] = []
     missing_trace_ids: list[str] = []
+    tool_schemas_by_config: dict[tuple[bool, bool], list[dict[str, Any]]] = {}
 
     for question_id in sorted(accepted_question_ids, key=lambda qid: int(qid.rpartition("/")[-1])):
         path = trace_path(question_id, synthesis_dir)
@@ -202,11 +219,19 @@ def _assemble_rows(
         _prepend_system_prompt(messages)
         _normalize_tool_call_arguments(messages)
 
+        feature_flags = _feature_flags(results, synthesis_dir)
+        if feature_flags not in tool_schemas_by_config:
+            tool_schemas_by_config[feature_flags] = _tool_schemas(
+                enable_schema_tools=feature_flags[0], enable_run_sql=feature_flags[1]
+            )
+        tools = tool_schemas_by_config[feature_flags]
+
         rows.append(
             {
                 "question_id": question_id,
                 "messages": messages,
-                "token_count": _token_count(tokenizer, messages),
+                "tools": tools,
+                "token_count": _token_count(tokenizer, messages, tools),
                 "tokenizer": tokenizer_name,
                 "message_format": "qwen3_5_chat_template",
             }
@@ -250,11 +275,13 @@ def assemble_fine_tuning_dataset(
     tmp_path.replace(output_path)
 
     token_counts = [row["token_count"] for row in rows]
+    tool_names = sorted({tool["function"]["name"] for row in rows for tool in row["tools"]})
     summary = {
         "accepted_outcomes": len(accepted_question_ids),
         "exported_trajectories": len(rows),
         "missing_trace_ids": missing_trace_ids,
         "tokenizer": tokenizer_name,
+        "tools": tool_names,
         "total_tokens": sum(token_counts),
         "median_tokens": median(token_counts) if token_counts else 0,
         "max_tokens": max(token_counts, default=0),
