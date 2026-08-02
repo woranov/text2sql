@@ -69,6 +69,7 @@ class ConfigArgs:
     schema_detail: Literal["basic", "detailed"]
     enable_db_env_for: list[datasets.BirdDatabaseName] | None = field(default_factory=list)
     enable_search_env: bool = False
+    include_evidence: bool = True
     max_turns: int = 10
     model: str = DEFAULT_LLM_MODEL
 
@@ -112,6 +113,7 @@ class Config:
         return cls(
             tools=AgentToolkit(tools, search_env=search_env, db_env=db_env),
             schema_detail=args.schema_detail,
+            include_evidence=args.include_evidence,
             db_env=db_env,
             search_env=search_env,
             max_turns=max_turns,

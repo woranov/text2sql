@@ -254,7 +254,7 @@ class RunSQLTool(AgentTool):
 
         except Exception as e:
             callback_data["error"] = f"({type(e)}) {e}"
-            raise LLMInputError(f"Failed to excecute SQL: ({type(e)}) {e}")
+            raise LLMInputError(f"Failed to execute SQL: ({type(e)}) {e}")
         finally:
             await self.run_callback(callback_data, runtime=runtime)
 
@@ -277,13 +277,13 @@ class SimpleTool:
 
         return ChatCompletionToolsParam.model_validate(self.schema)
 
-    def run(self, runtime: ToolRuntime, **kwargs: dict[str, Any]) -> str:
+    def run(self, runtime: ToolRuntime, **kwargs: Any) -> str:
         if inspect.iscoroutinefunction(self.fn):
             return cast(str, asyncio.run(self.fn(**kwargs, runtime=runtime)))
 
         return cast(str, self.fn(**kwargs, runtime=runtime))
 
-    async def run_async(self, runtime: ToolRuntime, **kwargs: dict[str, Any]) -> str:
+    async def run_async(self, runtime: ToolRuntime, **kwargs: Any) -> str:
         result = self.fn(**kwargs, runtime=runtime)
 
         if inspect.isawaitable(result):

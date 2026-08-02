@@ -5,7 +5,7 @@ import signal
 import threading
 import uuid
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Queue
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -50,6 +50,7 @@ dataset_schema = pa.schema(
                     [
                         pa.field("role", pa.string()),
                         pa.field("content", pa.string()),
+                        pa.field("name", pa.string(), nullable=True),
                         pa.field("tool_call_id", pa.string(), nullable=True),
                         pa.field(
                             "tool_calls",
@@ -138,7 +139,7 @@ def parquet_writer_worker(
             file_path = output_dir / f"chunk_{chunk_idx:04d}.parquet"
             pq.write_table(table, file_path)
             progress.completed += len(batch_results)
-            logger.info(f"Saved {len(batch_results)} training instances to {file_path}")
+            logger.info("Saved %d evaluation trajectories to %s", len(batch_results), file_path)
             chunk_idx += 1
 
         write_queue.task_done()
@@ -196,7 +197,7 @@ class InferenceArgs(BaseModel):
     model: str
     engine_args: AsyncEngineArgsT = Field(default=None, exclude=True)  # pyright: ignore[reportAssignmentType]
     sampling_params: SamplingParams = QWEN3_5_NON_THINKING_REASONING_PARAMS
-    chat_template_kwargs: dict[str, Any] = field(default_factory=lambda: CHAT_TEMPLATE_KWARGS_NO_THINKING)
+    chat_template_kwargs: dict[str, Any] = Field(default_factory=lambda: CHAT_TEMPLATE_KWARGS_NO_THINKING.copy())
     max_generation_time: float | None = 300.0
     max_concurrent_entries: int
 
@@ -288,9 +289,10 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, _cancel_main_task)
 
-    engine = AsyncLLMEngine.from_engine_args(vllm_config.engine_args)
+    engine_args = replace(vllm_config.engine_args or AsyncEngineArgs(), model=vllm_config.model)
+    engine = AsyncLLMEngine.from_engine_args(engine_args)
     sampling_params = vllm_config.sampling_params
-    tokenizer = AutoTokenizer.from_pretrained(vllm_config.engine_args.model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(engine_args.model, trust_remote_code=True)
     writer_chunk_size = experiment_config.writer_chunk_size
 
     current_chunk = []
@@ -387,12 +389,7 @@ async def process_entry(
     example: models.SupportsInference,
     max_generation_time: float | None,
 ) -> EntryResult:
-    state = CustomState(
-        db_env=config.db_env,
-        search_env=config.search_env,
-        example=example,
-        messages=[],
-    )
+    state = CustomState(db_env=config.db_env, search_env=config.search_env, example=example, messages=[])
     tool_parser = Qwen3CoderToolParser(
         tokenizer=tokenizer, tools=[tool.to_vllm() for tool in config.tools.get_simple_tools()]
     )
@@ -407,7 +404,7 @@ async def process_entry(
     agent_turns = 0
     error_msg = None
 
-    messages: list[dict[str, Any]] = state["messages"] + [
+    messages: list[dict[str, Any]] = [
         {
             "role": "system",
             "content": format_system_prompt(enable_tools=bool(config.tools.get_tools())),
@@ -422,10 +419,11 @@ async def process_entry(
                     else get_detailed_schema_info(config.db_env.get_db_info(example.db_id))
                 ),
                 question=example.question,
-                evidence=example.evidence,
+                evidence=example.evidence if config.include_evidence else None,
             ),
         },
     ]
+    state["messages"] = messages
 
     while agent_turns < config.max_turns:
         prompt_str = tokenizer.apply_chat_template(
@@ -487,7 +485,7 @@ async def process_entry(
         tasks = [tool_dispatcher.dispatch_async(call, state) for call in extracted_tools.tool_calls]
         tool_results = await asyncio.gather(*tasks)
 
-        for original_call, result_str in zip(extracted_tools.tool_calls, tool_results):
+        for original_call, result_str in zip(extracted_tools.tool_calls, tool_results, strict=True):
             messages.append(
                 {
                     "role": "tool",
