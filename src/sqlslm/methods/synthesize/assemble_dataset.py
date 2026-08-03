@@ -4,16 +4,17 @@ import argparse
 import json
 import logging
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from statistics import median
-from typing import Any, cast
+from typing import Any
 
 from langchain_core.messages import convert_to_openai_messages
 
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
+from sqlslm.methods.sft import IGNORE_INDEX, tokenize_sft_example
 from sqlslm.methods.tools import AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 from .schemas import StepResults
@@ -28,6 +29,14 @@ SYSTEM_PROMPT = (
 )
 RE_SQL_BLOCK = re.compile(r"```sql\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 RE_REASONING_BLOCK = re.compile(r"(<reasoning\b[^>]*>)(.*?)(</reasoning>)", re.DOTALL | re.IGNORECASE)
+
+
+def _percentile(values: list[int], percentile: float) -> int:
+    if not values:
+        return 0
+    ordered = sorted(values)
+    index = max(0, int(percentile * len(ordered) + 0.999999) - 1)
+    return ordered[index]
 
 
 def _normalized_sql(sql: str) -> str:
@@ -168,17 +177,6 @@ def _tool_schemas(*, enable_schema_tools: bool, enable_run_sql: bool) -> list[di
     return [tool.schema for tool in AgentToolkit(tool_types).get_simple_tools()]
 
 
-def _token_count(tokenizer: Any, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
-    encoded = tokenizer.apply_chat_template(
-        messages,
-        tools=tools,
-        tokenize=True,
-        add_generation_prompt=False,
-    )
-    token_ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
-    return len(cast(Sequence[Any], token_ids))
-
-
 def _assemble_rows(
     *,
     accepted_question_ids: Iterable[str],
@@ -226,12 +224,14 @@ def _assemble_rows(
             )
         tools = tool_schemas_by_config[feature_flags]
 
+        tokenized = tokenize_sft_example(tokenizer, messages=messages, tools=tools)
         rows.append(
             {
                 "question_id": question_id,
                 "messages": messages,
                 "tools": tools,
-                "token_count": _token_count(tokenizer, messages, tools),
+                "token_count": len(tokenized["input_ids"]),
+                "assistant_token_count": sum(label != IGNORE_INDEX for label in tokenized["labels"]),
                 "tokenizer": tokenizer_name,
                 "message_format": "qwen3_5_chat_template",
             }
@@ -275,6 +275,7 @@ def assemble_fine_tuning_dataset(
     tmp_path.replace(output_path)
 
     token_counts = [row["token_count"] for row in rows]
+    assistant_token_counts = [row["assistant_token_count"] for row in rows]
     tool_names = sorted({tool["function"]["name"] for row in rows for tool in row["tools"]})
     summary = {
         "accepted_outcomes": len(accepted_question_ids),
@@ -283,7 +284,11 @@ def assemble_fine_tuning_dataset(
         "tokenizer": tokenizer_name,
         "tools": tool_names,
         "total_tokens": sum(token_counts),
+        "total_assistant_tokens": sum(assistant_token_counts),
         "median_tokens": median(token_counts) if token_counts else 0,
+        "p90_tokens": _percentile(token_counts, 0.90),
+        "p95_tokens": _percentile(token_counts, 0.95),
+        "p99_tokens": _percentile(token_counts, 0.99),
         "max_tokens": max(token_counts, default=0),
     }
     summary_path = output_path.with_suffix(".summary.json")
