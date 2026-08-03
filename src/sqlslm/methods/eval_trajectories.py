@@ -1,8 +1,7 @@
-import itertools
 import json
 import logging
 from collections import Counter
-from collections.abc import MutableMapping
+from collections.abc import Iterable, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
@@ -44,6 +43,18 @@ class DatasetRow(TypedDict):
     error: str | None
 
 
+type FailureReason = (
+    Literal[
+        "missing_prediction",
+        "trajectory_error",
+        "invalid_answer_format",
+        "invalid_sql",
+        "sql_execution_error",
+    ]
+    | None
+)
+
+
 class TrajectoryEval(TypedDict):
     source: str
     question_id: str
@@ -54,6 +65,7 @@ class TrajectoryEval(TypedDict):
     valid_answer_format: bool
     valid_sql: bool
     sql_error: str | None
+    failure_reason: FailureReason
     correct_answer: bool
 
 
@@ -62,13 +74,12 @@ def has_valid_reasoning_tag(message: Message) -> tuple[bool, str | None]:
     if not ("<reasoning>" in content and "</reasoning>" in content):
         return False, None
 
-    content_before_reasoning = content.split("<reasoning>")[0]
+    content_before_reasoning, reasoning_and_after = content.split("<reasoning>", 1)
     if content_before_reasoning.strip():  # noqa: SIM103
         return False, None
 
-    content_after_reasoning = content.split("</reasoning>")[1]
-
-    reasoning_content = content.removeprefix("<reasoning>").removesuffix("</reasoning>").strip()
+    reasoning_content, content_after_reasoning = reasoning_and_after.split("</reasoning>", 1)
+    reasoning_content = reasoning_content.strip()
 
     has_answer = "```sql" in content_after_reasoning or "<answer>" in content_after_reasoning
     has_tool_calls = bool(message.get("tool_calls") or message.get("called_tools"))
@@ -81,37 +92,24 @@ def has_valid_reasoning_tag(message: Message) -> tuple[bool, str | None]:
 
 def has_valid_answer_tag(message: Message) -> tuple[bool, str | None]:
     content = message["content"]
-    sql_content = None
-
-    if "```sql" in content:
-        post_sql = content.rsplit("```sql", 1)[1]
-        if "```" in post_sql:
-            sql_content = post_sql.split("```", 1)[0].strip()
-
-    if not sql_content:
+    if "<answer>" not in content or "</answer>" not in content:
         return False, None
 
-    if "<answer>" not in content or "</answer>" not in content:
-        return False, sql_content
-
     answer_body = content.rsplit("<answer>", 1)[1].split("</answer>")[0].strip()
-
-    if not answer_body.startswith("```sql") or not answer_body.endswith("```"):
-        return False, sql_content
-
-    parts = answer_body.rsplit("```sql", 1)
-    before_sql = parts[0].strip()
-    after_sql = parts[1].split("```", 1)[1].strip()
-
-    if before_sql or after_sql:
-        return False, sql_content
-
-    return True, sql_content
+    if not answer_body.startswith("```sql"):
+        return False, None
+    post_sql = answer_body.removeprefix("```sql")
+    if "```" not in post_sql:
+        return False, None
+    sql_content, after_sql = post_sql.split("```", 1)
+    sql_content = sql_content.strip()
+    valid = bool(sql_content) and not after_sql.strip() and answer_body.endswith("```")
+    return valid, sql_content or None
 
 
 def is_sql_parseable(sql: str) -> tuple[bool, str | None]:
     try:
-        sqlglot.parse_one(sql)
+        sqlglot.parse_one(sql, dialect="sqlite")
         return True, None
     except sqlglot.errors.SqlglotError as e:
         logger.warning(f"SQL parsing failed for: {sql}\nError: {e}")
@@ -137,11 +135,13 @@ def eval_trajectory(
         valid_answer_format=False,
         valid_sql=False,
         sql_error=None,
+        failure_reason=None,
         correct_answer=False,
     )
 
     if trajectory["error"]:
         result["trajectory_error"] = trajectory["error"]
+        result["failure_reason"] = "trajectory_error"
 
     for message in trajectory["messages"]:
         if message["role"] != "assistant":
@@ -151,41 +151,48 @@ def eval_trajectory(
         result["valid_reasoning_format_messages"] += valid_reasoning
 
     last_message = next((msg for msg in reversed(trajectory["messages"]) if msg["role"] == "assistant"), None)
-    if last_message:
-        valid_answer, answer_sql = has_valid_answer_tag(last_message)
-        result["valid_answer_format"] = valid_answer
-        if answer_sql:
-            parseable = is_sql_parseable(answer_sql)
-            result["valid_sql"], result["sql_error"] = parseable
-            if parseable:
-                try:
-                    db_path = str(
-                        databases.databases_path / ground_truth["db_id"] / (ground_truth["db_id"] + ".sqlite")
-                    )
-                    conn = db_pool.acquire(db_path)
-                    try:
-                        cursor = conn.cursor()
-                        query_result = execute_with_timeout(cursor, conn, answer_sql)
-                        output_hash = query_output_hash_bird_ex(query_result)
-                        result["correct_answer"] = output_hash == ground_truth["output_hash_ex"]
-                    finally:
-                        db_pool.release(db_path, conn)
-                except Exception as e:
-                    logger.warning(f"SQL execution failed for: {answer_sql}\nError: {e}")
-                    result["sql_error"] = str(e)
+    if result["failure_reason"] == "trajectory_error":
+        return result
+    if last_message is None:
+        result["failure_reason"] = "invalid_answer_format"
+        return result
+
+    valid_answer, answer_sql = has_valid_answer_tag(last_message)
+    result["valid_answer_format"] = valid_answer
+    if not valid_answer or answer_sql is None:
+        result["failure_reason"] = "invalid_answer_format"
+        return result
+
+    parseable = is_sql_parseable(answer_sql)
+    result["valid_sql"], result["sql_error"] = parseable
+    if not parseable:
+        result["failure_reason"] = "invalid_sql"
+        return result
+
+    try:
+        db_path = str(databases.databases_path / ground_truth["db_id"] / (ground_truth["db_id"] + ".sqlite"))
+        conn = db_pool.acquire(db_path)
+        try:
+            cursor = conn.cursor()
+            query_result = execute_with_timeout(cursor, conn, answer_sql)
+            output_hash = query_output_hash_bird_ex(query_result)
+            result["correct_answer"] = output_hash == ground_truth["output_hash_ex"]
+        finally:
+            db_pool.release(db_path, conn)
+    except Exception as e:
+        logger.warning(f"SQL execution failed for: {answer_sql}\nError: {e}")
+        result["sql_error"] = f"{type(e).__name__}: {e}"
+        result["failure_reason"] = "sql_execution_error"
     return result
 
 
 type StatsDifficulty = Literal[eval.Difficulty, "all"]
 
 
-def eval_icl_experiment(output_dir: Path):
-    config = FullExperimentConfig.load(output_dir / "config.json")
-    dataset = datasets.dataset_map[config.dataset_name]
-    databases = dataset.databases
-
+def load_ground_truths(dataset: datasets.BirdDataset) -> dict[str, eval.GroundTruthResult]:
     def get_assert[T](val: T | None) -> T:
-        assert val is not None
+        if val is None:
+            raise ValueError(f"Dataset {dataset.name} has incomplete ground-truth data.")
         return val
 
     dataset_entries = {ex.question_id: ex for ex in models.ExampleEntry.load_all(dataset.annotations_path)}
@@ -205,28 +212,171 @@ def eval_icl_experiment(output_dir: Path):
             )
             for ex in dataset_entries.values()
         ]
+    ground_truths = {gt["question_id"]: gt for gt in dataset_ground_truths_list}
+    if len(ground_truths) != len(dataset_ground_truths_list):
+        raise ValueError(f"Dataset {dataset.name} has duplicate ground-truth question IDs.")
+    if set(ground_truths) != set(dataset_entries):
+        missing = sorted(set(dataset_entries) - set(ground_truths))
+        unexpected = sorted(set(ground_truths) - set(dataset_entries))
+        raise ValueError(
+            f"Ground truths do not match dataset {dataset.name}: missing={missing[:5]}, unexpected={unexpected[:5]}."
+        )
+    return ground_truths
 
-    dataset_ground_truths = {gt["question_id"]: gt for gt in dataset_ground_truths_list}
 
-    parquets = sorted(output_dir.glob("chunk_*.parquet"))
-    trajectories = itertools.chain.from_iterable(pq.read_table(parquet).to_pylist() for parquet in parquets)
+def load_trajectories(parquet_paths: Iterable[Path]) -> dict[str, DatasetRow]:
+    trajectories: dict[str, DatasetRow] = {}
+    for parquet_path in parquet_paths:
+        for raw_trajectory in pq.read_table(parquet_path).to_pylist():
+            trajectory = cast(DatasetRow, raw_trajectory)
+            question_id = trajectory["question_id"]
+            if question_id in trajectories:
+                raise ValueError(f"Duplicate trajectory for question_id={question_id!r}.")
+            trajectories[question_id] = trajectory
+    return trajectories
 
-    out: list[TrajectoryEval] = []
-    with CrossDbPool() as db_pool, ThreadPoolExecutor(max_workers=16) as executor:
-        futures = [
+
+def failed_evaluation(
+    *,
+    question_id: str,
+    ground_truth: eval.GroundTruthResult,
+    source: Path,
+    reason: Literal["missing_prediction", "trajectory_error"],
+    error: str,
+) -> TrajectoryEval:
+    return TrajectoryEval(
+        source=str(source),
+        question_id=question_id,
+        difficulty=ground_truth["difficulty"],
+        trajectory_error=error,
+        total_agent_turns=0,
+        valid_reasoning_format_messages=0,
+        valid_answer_format=False,
+        valid_sql=False,
+        sql_error=None,
+        failure_reason=reason,
+        correct_answer=False,
+    )
+
+
+def evaluate_trajectories(
+    trajectories: dict[str, DatasetRow],
+    *,
+    ground_truths: dict[str, eval.GroundTruthResult],
+    databases: datasets.BirdDatabases,
+    config: FullExperimentConfig,
+    max_workers: int = 16,
+) -> list[TrajectoryEval]:
+    unexpected_ids = sorted(set(trajectories) - set(ground_truths))
+    if unexpected_ids:
+        raise ValueError(f"Trajectories contain unexpected question IDs: {unexpected_ids[:5]}.")
+
+    out = [
+        failed_evaluation(
+            question_id=question_id,
+            ground_truth=ground_truths[question_id],
+            source=config.output_dir,
+            reason="missing_prediction",
+            error="No trajectory was produced for this dataset entry.",
+        )
+        for question_id in sorted(set(ground_truths) - set(trajectories))
+    ]
+
+    with CrossDbPool() as db_pool, ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_question_id = {
             executor.submit(
                 eval_trajectory,
                 trajectory,
-                ground_truth=dataset_ground_truths[trajectory["question_id"]],
+                ground_truth=ground_truths[question_id],
                 databases=databases,
                 config=config,
                 db_pool=db_pool,
-            )
-            for trajectory in trajectories
-        ]
+            ): question_id
+            for question_id, trajectory in trajectories.items()
+        }
 
-        for future in tqdm(as_completed(futures), total=config.progress.total, desc="Evaluating Trajectories"):
-            out.append(future.result())
+        for future in tqdm(as_completed(future_to_question_id), total=len(future_to_question_id), desc="Evaluating"):
+            question_id = future_to_question_id[future]
+            try:
+                out.append(future.result())
+            except Exception as exc:
+                logger.exception("Evaluation failed for question_id=%s", question_id)
+                out.append(
+                    failed_evaluation(
+                        question_id=question_id,
+                        ground_truth=ground_truths[question_id],
+                        source=config.output_dir,
+                        reason="trajectory_error",
+                        error=f"Evaluation failed: {type(exc).__name__}: {exc}",
+                    )
+                )
+
+    return sorted(out, key=lambda entry: entry["question_id"])
+
+
+def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty, dict[str, int | float]]:
+    summary_stats = cast(
+        MutableMapping[StatsDifficulty, MutableMapping[str, int | float]],
+        {"all": Counter[str]()}
+        | {cast(eval.Difficulty, difficulty): Counter[str]() for difficulty in ["simple", "moderate", "challenging"]},
+    )
+
+    def stats_for_entry(entry: TrajectoryEval) -> dict[str, int]:
+        failure_reason = entry["failure_reason"]
+        return {
+            "count": 1,
+            "total_agent_turns": entry["total_agent_turns"],
+            "valid_reasoning_format_messages": entry["valid_reasoning_format_messages"],
+            "valid_answer_format": int(entry["valid_answer_format"]),
+            "valid_sql": int(entry["valid_sql"]),
+            "sql_execution_error": int(failure_reason == "sql_execution_error"),
+            "trajectory_error": int(failure_reason == "trajectory_error"),
+            "missing_prediction": int(failure_reason == "missing_prediction"),
+            "invalid_answer_format": int(failure_reason == "invalid_answer_format"),
+            "invalid_sql": int(failure_reason == "invalid_sql"),
+            "correct_answer": int(entry["correct_answer"]),
+        }
+
+    for entry in out:
+        entry_stats = stats_for_entry(entry)
+        summary_stats[entry["difficulty"]].update(entry_stats)
+        summary_stats["all"].update(entry_stats)
+
+    ratio_stats = [
+        "total_agent_turns",
+        "valid_reasoning_format_messages",
+        "valid_answer_format",
+        "valid_sql",
+        "sql_execution_error",
+        "trajectory_error",
+        "missing_prediction",
+        "invalid_answer_format",
+        "invalid_sql",
+        "correct_answer",
+    ]
+    result: dict[StatsDifficulty, dict[str, int | float]] = {}
+    for difficulty in tuple[StatsDifficulty, ...](("simple", "moderate", "challenging", "all")):
+        totals = dict(summary_stats[difficulty])
+        totals.setdefault("count", 0)
+        count = int(totals.get("count", 0))
+        for stat in ratio_stats:
+            totals.setdefault(stat, 0)
+            totals[f"{stat}_ratio"] = totals[stat] / count if count else 0.0
+        result[difficulty] = totals
+    return result
+
+
+def eval_icl_experiment(output_dir: Path) -> dict[StatsDifficulty, dict[str, int | float]]:
+    config = FullExperimentConfig.load(output_dir / "config.json")
+    dataset = datasets.dataset_map[config.dataset_name]
+    ground_truths = load_ground_truths(dataset)
+    trajectories = load_trajectories(sorted(output_dir.glob("chunk_*.parquet")))
+    out = evaluate_trajectories(
+        trajectories,
+        ground_truths=ground_truths,
+        databases=dataset.databases,
+        config=config,
+    )
 
     output_path = output_dir / "trajectory_evaluation.jsonl"
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,58 +384,15 @@ def eval_icl_experiment(output_dir: Path):
         for entry in out:
             f.write(json.dumps(entry) + "\n")
 
-    logger.info(f"Results written to: {output_path}")
+    logger.info("Results written to: %s", output_path)
 
-    summary_stats = cast(
-        MutableMapping[StatsDifficulty, MutableMapping[str, int | float]],
-        {"all": Counter[str]()}
-        | {cast(eval.Difficulty, difficulty): Counter[str]() for difficulty in ["simple", "moderate", "challenging"]},
-    )
-
-    for entry in out:
-        difficulty = entry["difficulty"]
-        summary_stats[difficulty].update(
-            {
-                "count": 1,
-                "total_agent_turns": entry["total_agent_turns"],
-                "valid_reasoning_format_messages": entry["valid_reasoning_format_messages"],
-                "valid_answer_format": int(entry["valid_answer_format"]),
-                "valid_sql": int(entry["valid_sql"]),
-                "correct_answer": int(entry["correct_answer"]),
-            }
-        )
-        summary_stats["all"].update(
-            {
-                "count": 1,
-                "total_agent_turns": entry["total_agent_turns"],
-                "valid_reasoning_format_messages": entry["valid_reasoning_format_messages"],
-                "valid_answer_format": int(entry["valid_answer_format"]),
-                "valid_sql": int(entry["valid_sql"]),
-                "correct_answer": int(entry["correct_answer"]),
-            }
-        )
-
-    for difficulty in tuple[StatsDifficulty, ...](("simple", "moderate", "challenging", "all")):
-        summary_stats[difficulty] = totals = dict(summary_stats[difficulty])
-        if not totals:
-            continue
-
-        with_ratio_stats = [
-            "total_agent_turns",
-            "valid_reasoning_format_messages",
-            "valid_answer_format",
-            "valid_sql",
-            "correct_answer",
-        ]
-        count = totals.get("count", 0) or 1
-        for stat in with_ratio_stats:
-            totals[f"{stat}_ratio"] = (totals[stat] / count) if count else 0
-
+    summary_stats = summarize_evaluations(out)
     output_path_summary = output_dir / "trajectory_evaluation_summary.json"
     with output_path_summary.open("w", encoding="utf-8") as f:
         json.dump(summary_stats, f, indent=2)
 
-    logger.info(f"Summary stats written to: {output_path_summary}")
+    logger.info("Summary stats written to: %s", output_path_summary)
+    return summary_stats
 
 
 def main():
