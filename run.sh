@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Create data directories if they don't exist
 mkdir -p "${DATA_ROOT:-/workspace}" "${QDRANT_PATH:-/workspace/qdrant_storage}"
+PROJECT_SOURCE_DIR=""
 
 # Start embedded Qdrant server in the background
 echo "Starting internal Qdrant server..."
@@ -19,6 +20,7 @@ if [ -d "/project" ] && [ "$(ls -A /project 2>/dev/null)" ]; then
     echo "Local mount detected at /project. Installing package..."
     pip install --no-cache-dir /project
     rm -rf /project/build
+    PROJECT_SOURCE_DIR="/project"
 else
     echo "No local /project mount detected. Proceeding with GitHub checkout..."
 
@@ -41,9 +43,23 @@ else
             cp "$TARGET_DIR/datasets/*.json" "${DATA_ROOT:-/workspace}/datasets/" || echo "WARNING: copying dataset files failed"
             echo "Installing project from GitHub in editable mode..."
             pip install --no-cache-dir -e "$TARGET_DIR" || echo "WARNING: pip install project failed"
+            PROJECT_SOURCE_DIR="$TARGET_DIR"
         fi
     else
         echo "Warning: No /project mounted and no GITHUB_ACCESS_TOKEN or PROJECT_GITHUB_REPO provided. Skipping installation."
+    fi
+fi
+
+# Seed the notebook from the project version installed above. The workspace is
+# persistent, so never overwrite a notebook the user may already have edited.
+TRAINING_NOTEBOOK_TARGET="${DATA_ROOT:-/workspace}/train-sft.ipynb"
+if [ -n "$PROJECT_SOURCE_DIR" ]; then
+    TRAINING_NOTEBOOK_SOURCE="$PROJECT_SOURCE_DIR/notebooks/train-sft.ipynb"
+    if [ -f "$TRAINING_NOTEBOOK_SOURCE" ] && [ ! -e "$TRAINING_NOTEBOOK_TARGET" ]; then
+        cp "$TRAINING_NOTEBOOK_SOURCE" "$TRAINING_NOTEBOOK_TARGET"
+        echo "Created training notebook at $TRAINING_NOTEBOOK_TARGET"
+    elif [ ! -f "$TRAINING_NOTEBOOK_SOURCE" ]; then
+        echo "WARNING: Training notebook not found at $TRAINING_NOTEBOOK_SOURCE"
     fi
 fi
 

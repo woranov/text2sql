@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import argparse
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sqlslm.methods.sft import IGNORE_INDEX, QWEN3_5_LANGUAGE_LORA_TARGETS, assert_no_truncation, tokenize_sft_example
+
+DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
+DEFAULT_MAX_LENGTH = 25_000
+
+
+@dataclass
+class AssistantOnlyCollator:
+    tokenizer: Any
+    pad_to_multiple_of: int = 8
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        if not features:
+            raise ValueError("Cannot collate an empty batch.")
+        longest = max(len(feature["input_ids"]) for feature in features)
+        padded_length = ((longest + self.pad_to_multiple_of - 1) // self.pad_to_multiple_of) * self.pad_to_multiple_of
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is None:
+            raise ValueError("Tokenizer needs a pad token before collation.")
+
+        input_ids: list[list[int]] = []
+        labels: list[list[int]] = []
+        attention_mask: list[list[int]] = []
+        for feature in features:
+            length = len(feature["input_ids"])
+            padding = padded_length - length
+            input_ids.append([*feature["input_ids"], *([pad_id] * padding)])
+            labels.append([*feature["labels"], *([IGNORE_INDEX] * padding)])
+            attention_mask.append([1] * length + [0] * padding)
+
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+        }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="QLoRA SFT for one assembled Qwen3.5 trajectory corpus.")
+    parser.add_argument("dataset", type=Path, help="Assembled fine_tuning_traces.jsonl.")
+    parser.add_argument("output_dir", type=Path, help="Directory in which to save checkpoints and the adapter.")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--max-length", type=int, default=DEFAULT_MAX_LENGTH)
+    parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--report-to", choices=("none", "wandb"), default="none")
+    parser.add_argument("--run-name", default=None, help="Optional run name used by the configured metrics reporter.")
+    return parser
+
+
+def main() -> None:
+    try:
+        import torch
+        from peft import LoraConfig, prepare_model_for_kbit_training  # pyright: ignore[reportMissingImports]
+        from transformers import AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
+        from trl import SFTConfig, SFTTrainer  # pyright: ignore[reportMissingImports]
+
+        from datasets import load_dataset  # pyright: ignore[reportAttributeAccessIssue]
+    except ImportError as exc:
+        raise RuntimeError("Run this entry point in the Runpod image with the pinned SFT dependencies.") from exc
+
+    args = _build_parser().parse_args()
+    if not args.dataset.is_file():
+        raise FileNotFoundError(args.dataset)
+    if args.report_to == "wandb":
+        try:
+            import wandb  # noqa: F401  # pyright: ignore[reportMissingImports]
+        except ImportError as exc:
+            raise RuntimeError("--report-to=wandb requires the optional wandb package.") from exc
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    dataset = load_dataset("json", data_files=str(args.dataset), split="train")
+
+    def prepare_row(row: dict[str, Any]) -> dict[str, list[int]]:
+        tokenized = tokenize_sft_example(tokenizer, messages=row["messages"], tools=row["tools"])
+        assert_no_truncation(
+            token_count=len(tokenized["input_ids"]),
+            max_length=args.max_length,
+            question_id=row["question_id"],
+        )
+        return tokenized
+
+    dataset = dataset.map(
+        prepare_row,
+        remove_columns=dataset.column_names,
+        desc="Rendering trajectories and building assistant-only labels",
+    )
+
+    quantization_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.bfloat16,
+    )
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    model = AutoModelForImageTextToText.from_pretrained(
+        args.model,
+        dtype=torch.bfloat16,
+        quantization_config=quantization_config,
+        device_map={"": local_rank},
+        trust_remote_code=True,
+    )
+    model.config.use_cache = False
+    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+
+    lora_config = LoraConfig(
+        task_type="CAUSAL_LM",
+        r=16,
+        lora_alpha=32,
+        lora_dropout=0.05,
+        bias="none",
+        target_modules=QWEN3_5_LANGUAGE_LORA_TARGETS,
+    )
+    training_args = SFTConfig(
+        output_dir=str(args.output_dir),
+        num_train_epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        max_length=args.max_length,
+        bf16=True,
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        optim="paged_adamw_8bit",
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.05,
+        logging_steps=5,
+        save_strategy="epoch",
+        save_total_limit=2,
+        seed=args.seed,
+        data_seed=args.seed,
+        report_to=args.report_to,
+        run_name=args.run_name,
+        remove_unused_columns=True,
+        dataset_kwargs={"skip_prepare_dataset": True},
+    )
+    trainer = SFTTrainer(
+        model=model,
+        args=training_args,
+        train_dataset=dataset,
+        processing_class=tokenizer,
+        peft_config=lora_config,
+        data_collator=AssistantOnlyCollator(tokenizer),
+    )
+    trainer.train()
+    trainer.save_model(str(args.output_dir / "final_adapter"))
+    tokenizer.save_pretrained(args.output_dir / "final_adapter")
+
+
+if __name__ == "__main__":
+    main()
