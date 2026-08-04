@@ -39,13 +39,20 @@ RUN pip install --no-cache-dir \
     bitsandbytes==0.49.2 \
     datasets==4.8.3 \
     wandb==0.28.0 && \
-    pip check
+    python -c "import onnxruntime as ort; providers = ort.get_available_providers(); assert 'CUDAExecutionProvider' in providers, providers" && \
+    dependency_check_output="$(pip check 2>&1 || true)" && \
+    printf '%s\n' "$dependency_check_output" && \
+    unexpected_dependency_errors="$(printf '%s\n' "$dependency_check_output" | sed '/^fastembed .* requires onnxruntime, which is not installed\.$/d')" && \
+    test -z "$unexpected_dependency_errors"
 
 # Qwen3.5 uses gated linear-attention layers. The Transformers fallback is
 # substantially slower and more memory hungry at the 25k-token training tail.
 RUN pip install --no-cache-dir "flash-linear-attention[cuda]==0.5.2" && \
     MAX_JOBS=4 pip install --no-cache-dir --no-build-isolation causal-conv1d==1.6.2.post1 && \
-    pip check
+    dependency_check_output="$(pip check 2>&1 || true)" && \
+    printf '%s\n' "$dependency_check_output" && \
+    unexpected_dependency_errors="$(printf '%s\n' "$dependency_check_output" | sed '/^fastembed .* requires onnxruntime, which is not installed\.$/d')" && \
+    test -z "$unexpected_dependency_errors"
 
 
 COPY run.sh /app/run.sh
