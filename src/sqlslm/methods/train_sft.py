@@ -55,6 +55,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    parser.add_argument("--save-strategy", choices=("epoch", "steps"), default="epoch")
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        default=50,
+        help="Optimizer-step interval used when --save-strategy=steps.",
+    )
+    parser.add_argument("--save-total-limit", type=int, default=2)
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        type=Path,
+        default=None,
+        help="Trainer checkpoint directory to resume, for example OUTPUT_DIR/checkpoint-150.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--report-to", choices=("none", "wandb"), default="none")
     parser.add_argument("--run-name", default=None, help="Optional run name used by the configured metrics reporter.")
@@ -75,6 +89,12 @@ def main() -> None:
     args = _build_parser().parse_args()
     if not args.dataset.is_file():
         raise FileNotFoundError(args.dataset)
+    if args.save_steps <= 0:
+        raise ValueError("--save-steps must be positive.")
+    if args.save_total_limit <= 0:
+        raise ValueError("--save-total-limit must be positive.")
+    if args.resume_from_checkpoint is not None and not args.resume_from_checkpoint.is_dir():
+        raise FileNotFoundError(args.resume_from_checkpoint)
     if args.report_to == "wandb":
         try:
             import wandb  # noqa: F401  # pyright: ignore[reportMissingImports]
@@ -142,8 +162,9 @@ def main() -> None:
         lr_scheduler_type="cosine",
         warmup_ratio=0.05,
         logging_steps=5,
-        save_strategy="epoch",
-        save_total_limit=2,
+        save_strategy=args.save_strategy,
+        save_steps=args.save_steps,
+        save_total_limit=args.save_total_limit,
         seed=args.seed,
         data_seed=args.seed,
         report_to=args.report_to,
@@ -159,7 +180,9 @@ def main() -> None:
         peft_config=lora_config,
         data_collator=AssistantOnlyCollator(tokenizer),
     )
-    trainer.train()
+    trainer.train(
+        resume_from_checkpoint=str(args.resume_from_checkpoint) if args.resume_from_checkpoint is not None else None
+    )
     trainer.save_model(str(args.output_dir / "final_adapter"))
     tokenizer.save_pretrained(args.output_dir / "final_adapter")
 
