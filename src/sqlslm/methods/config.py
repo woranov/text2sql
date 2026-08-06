@@ -102,7 +102,13 @@ class Config:
 
         tool_names = args.tools
         tools: list[BaseTool | type[AgentTool]] = []
-        all_tools = {tool.name: tool for tool in (SearchTool, GetColumnInfoTool, RunSQLTool)}
+        # Pydantic 2.14 no longer exposes model field defaults as class
+        # attributes, so do not discover tool names through ``Tool.name``.
+        all_tools: dict[str, type[AgentTool]] = {
+            "search": SearchTool,
+            "get_column_info": GetColumnInfoTool,
+            "run_sql": RunSQLTool,
+        }
         for tool_name in tool_names:
             if tool_name not in all_tools:
                 raise ValueError(f"Unknown tool name: {tool_name}. Available tools: {list(all_tools.keys())}")
