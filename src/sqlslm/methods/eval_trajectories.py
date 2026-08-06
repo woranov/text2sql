@@ -366,7 +366,8 @@ def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty
     return result
 
 
-def eval_icl_experiment(output_dir: Path) -> dict[StatsDifficulty, dict[str, int | float]]:
+def evaluate_experiment(output_dir: Path) -> dict[StatsDifficulty, dict[str, int | float]]:
+    """Evaluate one saved vLLM experiment and write per-trajectory and summary results."""
     config = FullExperimentConfig.load(output_dir / "config.json")
     dataset = datasets.dataset_map[config.dataset_name]
     ground_truths = load_ground_truths(dataset)
@@ -395,6 +396,10 @@ def eval_icl_experiment(output_dir: Path) -> dict[StatsDifficulty, dict[str, int
     return summary_stats
 
 
+# Backwards compatibility for notebooks written before SFT adapter evaluation.
+eval_icl_experiment = evaluate_experiment
+
+
 def main():
     import argparse
 
@@ -402,7 +407,7 @@ def main():
     parser.add_argument("output_dir", type=Path, help="Directory containing the experiment outputs to evaluate.")
     args = parser.parse_args()
 
-    eval_icl_experiment(args.output_dir)
+    evaluate_experiment(args.output_dir)
 
 
 if __name__ == "__main__":

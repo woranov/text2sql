@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, cast
+
+from sqlslm import models
+from sqlslm.bird import datasets
+from sqlslm.methods.config import ConfigArgs
+from sqlslm.methods.prompts import SYSTEM_PROMPT
+
+if TYPE_CHECKING:
+    from sqlslm.methods.vllm import FullExperimentConfigWithDataset
+
+Condition = Literal["all-tools", "schema-only", "sql-only", "no-tools"]
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionConfig:
+    tools: tuple[str, ...]
+    schema_detail: Literal["basic", "detailed"]
+    enable_search_env: bool
+
+
+CONDITIONS: dict[Condition, ConditionConfig] = {
+    "all-tools": ConditionConfig(
+        tools=("search", "get_column_info", "run_sql"),
+        schema_detail="basic",
+        enable_search_env=True,
+    ),
+    "schema-only": ConditionConfig(
+        tools=("search", "get_column_info"),
+        schema_detail="basic",
+        enable_search_env=True,
+    ),
+    "sql-only": ConditionConfig(
+        tools=("run_sql",),
+        schema_detail="detailed",
+        enable_search_env=False,
+    ),
+    "no-tools": ConditionConfig(tools=(), schema_detail="detailed", enable_search_env=False),
+}
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SftEvaluationConfig:
+    adapter: Path
+    output_dir: Path
+    dataset: datasets.BirdDataset
+    condition: Condition
+    model: str = "qwen/Qwen3.5-9B"
+    include_evidence: bool = False
+    system_prompt: str = SYSTEM_PROMPT
+    max_turns: int = 10
+    max_model_len: int = 32_768
+    max_concurrent_entries: int = 16
+    max_num_batched_tokens: int = 32_768
+    gpu_memory_utilization: float = 0.9
+    writer_chunk_size: int = 64
+    max_generation_time: float = 300.0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run agentic BIRD evaluation with a Qwen3.5 SFT LoRA adapter.")
+    parser.add_argument("adapter", type=Path, help="PEFT adapter directory, such as checkpoint-225 or final_adapter.")
+    parser.add_argument("output_dir", type=Path, help="New directory for config.json and trajectory Parquet chunks.")
+    datasets.add_parser_dataset_arguments(parser)
+    parser.add_argument("--condition", choices=tuple(CONDITIONS), required=True)
+    parser.add_argument("--model", default="qwen/Qwen3.5-9B")
+    parser.add_argument(
+        "--include-evidence",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include BIRD evidence in the user prompt. Disabled by default to match the assembled SFT data.",
+    )
+    parser.add_argument(
+        "--system-prompt-file",
+        type=Path,
+        default=None,
+        help="UTF-8 prompt file. Defaults to the exact raw system prompt stored in the assembled SFT data.",
+    )
+    parser.add_argument("--max-turns", type=int, default=10)
+    parser.add_argument("--max-model-len", type=int, default=32_768)
+    parser.add_argument("--max-concurrent-entries", type=int, default=16)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=32_768)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--writer-chunk-size", type=int, default=64)
+    parser.add_argument("--max-generation-time", type=float, default=300.0)
+    return parser
+
+
+def _adapter_rank(adapter: Path) -> int:
+    config_path = adapter / "adapter_config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"PEFT adapter config not found: {config_path}")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    rank = config.get("r")
+    if not isinstance(rank, int) or rank <= 0:
+        raise ValueError(f"Invalid LoRA rank in {config_path}: {rank!r}")
+    return rank
+
+
+def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWithDataset:
+    """Build a vLLM experiment with the dataset attached, without running it."""
+    adapter = config.adapter.resolve()
+    rank = _adapter_rank(adapter)
+    output_dir = config.output_dir.resolve()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"Evaluation output directory is not empty: {output_dir}")
+    condition = CONDITIONS[config.condition]
+
+    # vLLM is deliberately imported only inside the Runpod entry point. It is
+    # installed by the GPU image rather than as a base project dependency.
+    from vllm.engine.arg_utils import AsyncEngineArgs
+
+    from sqlslm.methods.vllm import FullExperimentConfig, InferenceArgs
+
+    engine_args = AsyncEngineArgs(
+        model=config.model,
+        trust_remote_code=True,
+        max_model_len=config.max_model_len,
+        tensor_parallel_size=1,
+        gpu_memory_utilization=config.gpu_memory_utilization,
+        kv_cache_dtype="fp8",
+        max_num_seqs=config.max_concurrent_entries,
+        max_num_batched_tokens=config.max_num_batched_tokens,
+        language_model_only=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enable_lora=True,
+        max_lora_rank=rank,
+    )
+    experiment = FullExperimentConfig(
+        output_dir=output_dir,
+        config_args=ConfigArgs(
+            tools=list(condition.tools),
+            schema_detail=condition.schema_detail,
+            enable_db_env_for=[config.dataset.databases.name],
+            enable_search_env=condition.enable_search_env,
+            include_evidence=config.include_evidence,
+            max_turns=config.max_turns,
+            model=config.model,
+        ),
+        inference_args=InferenceArgs(
+            model=config.model,
+            engine_args=engine_args,
+            max_generation_time=config.max_generation_time,
+            max_concurrent_entries=config.max_concurrent_entries,
+            system_prompt=config.system_prompt,
+            lora_path=adapter,
+            lora_name=f"{config.condition}-{adapter.name}",
+        ),
+        writer_chunk_size=config.writer_chunk_size,
+        dataset_name=config.dataset.name,
+    )
+    examples = models.ExampleEntry.load_all(config.dataset.annotations_path)
+    return experiment.with_dataset(examples)
+
+
+async def run_sft_evaluation(config: SftEvaluationConfig) -> FullExperimentConfigWithDataset:
+    """Build and run one SFT adapter evaluation, returning its experiment state."""
+    from sqlslm.methods.vllm import run_batch_inference
+
+    experiment = build_sft_experiment(config)
+    logging.basicConfig(level=logging.INFO)
+    await run_batch_inference(experiment)
+    return experiment
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    if args.system_prompt_file is not None and not args.system_prompt_file.is_file():
+        raise FileNotFoundError(args.system_prompt_file)
+    system_prompt = (
+        args.system_prompt_file.read_text(encoding="utf-8") if args.system_prompt_file is not None else SYSTEM_PROMPT
+    )
+    config = SftEvaluationConfig(
+        adapter=args.adapter,
+        output_dir=args.output_dir,
+        dataset=cast(datasets.BirdDataset, args.dataset),
+        condition=cast(Condition, args.condition),
+        model=args.model,
+        include_evidence=args.include_evidence,
+        system_prompt=system_prompt,
+        max_turns=args.max_turns,
+        max_model_len=args.max_model_len,
+        max_concurrent_entries=args.max_concurrent_entries,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        writer_chunk_size=args.writer_chunk_size,
+        max_generation_time=args.max_generation_time,
+    )
+    asyncio.run(run_sft_evaluation(config))
+
+
+if __name__ == "__main__":
+    main()
