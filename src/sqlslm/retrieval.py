@@ -47,9 +47,6 @@ COLLECTION_NAME = "agent_schema_registry"
 dense_model = TextEmbedding(model_name=config.EMBEDDING_DENSE_MODEL, cuda=CUDA_AVAILABLE)
 sparse_model = SparseTextEmbedding(model_name=config.EMBEDDING_SPARSE_MODEL, cuda=CUDA_AVAILABLE)
 
-client.set_model(config.EMBEDDING_DENSE_MODEL, cuda=CUDA_AVAILABLE)
-client.set_sparse_model(config.EMBEDDING_SPARSE_MODEL, cuda=CUDA_AVAILABLE)
-
 if not client.collection_exists(COLLECTION_NAME):
     client.create_collection(
         collection_name=COLLECTION_NAME,
@@ -131,8 +128,17 @@ def ingest_all(db_infos: DatabaseInfos):
                     raw_text=text_to_embed,
                 )
 
-                dense_doc = models.Document(text=text_to_embed, model=config.EMBEDDING_DENSE_MODEL)
-                sparse_doc = models.Document(text=text_to_embed, model=config.EMBEDDING_SPARSE_MODEL)
+                inference_options = {"cuda": CUDA_AVAILABLE}
+                dense_doc = models.Document(
+                    text=text_to_embed,
+                    model=config.EMBEDDING_DENSE_MODEL,
+                    options=inference_options,
+                )
+                sparse_doc = models.Document(
+                    text=text_to_embed,
+                    model=config.EMBEDDING_SPARSE_MODEL,
+                    options=inference_options,
+                )
 
                 hybrid_documents.append({"dense": dense_doc, "sparse": sparse_doc})
                 metadata.append(payload)
