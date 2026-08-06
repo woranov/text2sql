@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlslm.methods.sft import IGNORE_INDEX, QWEN3_5_LANGUAGE_LORA_TARGETS, assert_no_truncation, tokenize_sft_example
 
-DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
+DEFAULT_MODEL = "qwen/Qwen3.5-9B"
 DEFAULT_MAX_LENGTH = 25_000
 
 
