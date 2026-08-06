@@ -4,6 +4,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 IGNORE_INDEX = -100
+SFT_SYSTEM_PROMPT = (
+    "You are a data science expert. Below, you are provided with a database schema and a natural language "
+    "question. Your task is to understand the schema and generate a valid SQL query to answer the question."
+)
 
 # Every linear projection in Qwen3.5's language model, including the gated-delta
 # layers. These suffixes deliberately do not match the vision encoder's qkv,

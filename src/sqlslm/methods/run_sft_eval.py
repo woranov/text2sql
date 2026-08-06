@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from sqlslm import models
 from sqlslm.bird import datasets
 from sqlslm.methods.config import ConfigArgs
-from sqlslm.methods.prompts import SYSTEM_PROMPT
+from sqlslm.methods.sft import SFT_SYSTEM_PROMPT
 
 if TYPE_CHECKING:
     from sqlslm.methods.vllm import FullExperimentConfigWithDataset
@@ -54,7 +54,7 @@ class SftEvaluationConfig:
     condition: Condition
     model: str = "qwen/Qwen3.5-9B"
     include_evidence: bool = False
-    system_prompt: str = SYSTEM_PROMPT
+    system_prompt: str = SFT_SYSTEM_PROMPT
     max_turns: int = 10
     max_model_len: int = 32_768
     max_concurrent_entries: int = 16
@@ -176,7 +176,9 @@ def main() -> None:
     if args.system_prompt_file is not None and not args.system_prompt_file.is_file():
         raise FileNotFoundError(args.system_prompt_file)
     system_prompt = (
-        args.system_prompt_file.read_text(encoding="utf-8") if args.system_prompt_file is not None else SYSTEM_PROMPT
+        args.system_prompt_file.read_text(encoding="utf-8")
+        if args.system_prompt_file is not None
+        else SFT_SYSTEM_PROMPT
     )
     config = SftEvaluationConfig(
         adapter=args.adapter,

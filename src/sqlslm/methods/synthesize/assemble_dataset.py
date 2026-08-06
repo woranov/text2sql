@@ -14,7 +14,7 @@ from langchain_core.messages import convert_to_openai_messages
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
-from sqlslm.methods.sft import IGNORE_INDEX, tokenize_sft_example
+from sqlslm.methods.sft import IGNORE_INDEX, SFT_SYSTEM_PROMPT, tokenize_sft_example
 from sqlslm.methods.tools import AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 from .schemas import StepResults
@@ -23,10 +23,8 @@ from .shared import assemble_final_trace, trace_path
 logger = logging.getLogger(__name__)
 
 DEFAULT_TOKENIZER = "qwen/Qwen3.5-9B"
-SYSTEM_PROMPT = (
-    "You are a data science expert. Below, you are provided with a database schema and a natural language "
-    "question. Your task is to understand the schema and generate a valid SQL query to answer the question."
-)
+# Backwards-compatible name for callers that imported the assembly constant.
+SYSTEM_PROMPT = SFT_SYSTEM_PROMPT
 RE_SQL_BLOCK = re.compile(r"```sql\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 RE_REASONING_BLOCK = re.compile(r"(<reasoning\b[^>]*>)(.*?)(</reasoning>)", re.DOTALL | re.IGNORECASE)
 
