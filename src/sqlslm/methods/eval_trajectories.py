@@ -1,5 +1,6 @@
 import json
 import logging
+from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Iterable, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -124,6 +125,7 @@ def eval_trajectory(
     databases: datasets.BirdDatabases,
     config: "FullExperimentConfig",
     db_pool: CrossDbPool,
+    sql_timeout_sec: float | None = 60.0,
 ) -> TrajectoryEval:
     result = TrajectoryEval(
         source=str(config.output_dir),
@@ -174,7 +176,7 @@ def eval_trajectory(
         conn = db_pool.acquire(db_path)
         try:
             cursor = conn.cursor()
-            query_result = execute_with_timeout(cursor, conn, answer_sql)
+            query_result = execute_with_timeout(cursor, conn, answer_sql, timeout_sec=sql_timeout_sec)
             output_hash = query_output_hash_bird_ex(query_result)
             result["correct_answer"] = output_hash == ground_truth["output_hash_ex"]
         finally:
@@ -266,7 +268,10 @@ def evaluate_trajectories(
     databases: datasets.BirdDatabases,
     config: FullExperimentConfig,
     max_workers: int = 16,
+    sql_timeout_sec: float | None = 60.0,
 ) -> list[TrajectoryEval]:
+    if max_workers < 1:
+        raise ValueError("max_workers must be positive")
     unexpected_ids = sorted(set(trajectories) - set(ground_truths))
     if unexpected_ids:
         raise ValueError(f"Trajectories contain unexpected question IDs: {unexpected_ids[:5]}.")
@@ -291,6 +296,7 @@ def evaluate_trajectories(
                 databases=databases,
                 config=config,
                 db_pool=db_pool,
+                sql_timeout_sec=sql_timeout_sec,
             ): question_id
             for question_id, trajectory in trajectories.items()
         }
@@ -366,33 +372,53 @@ def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty
     return result
 
 
-def evaluate_experiment(output_dir: Path) -> dict[StatsDifficulty, dict[str, int | float]]:
-    """Evaluate one saved vLLM experiment and write per-trajectory and summary results."""
+def evaluate_experiment(
+    output_dir: Path,
+    *,
+    dataset: datasets.BirdDataset | None = None,
+    trajectory_paths: Iterable[Path] | None = None,
+    trajectory_glob: str = "chunk_*.parquet",
+    max_workers: int = 16,
+    sql_timeout_sec: float | None = 60.0,
+    output_path: Path | None = None,
+    summary_path: Path | None = None,
+    write_outputs: bool = True,
+) -> dict[StatsDifficulty, dict[str, int | float]]:
+    """Evaluate a saved vLLM experiment.
+
+    ``dataset`` can override the dataset recorded in ``config.json``. This is
+    useful when evaluating trajectories against a separately selected BIRD
+    annotation set. ``trajectory_paths`` supports callers that have a custom
+    set of Parquet chunks; otherwise ``trajectory_glob`` is resolved below
+    ``output_dir``. Set ``write_outputs=False`` for an in-memory evaluation.
+    """
     config = FullExperimentConfig.load(output_dir / "config.json")
-    dataset = datasets.dataset_map[config.dataset_name]
+    dataset = dataset or datasets.dataset_map[config.dataset_name]
     ground_truths = load_ground_truths(dataset)
-    trajectories = load_trajectories(sorted(output_dir.glob("chunk_*.parquet")))
+    paths = list(trajectory_paths) if trajectory_paths is not None else sorted(output_dir.glob(trajectory_glob))
+    trajectories = load_trajectories(paths)
     out = evaluate_trajectories(
         trajectories,
         ground_truths=ground_truths,
         databases=dataset.databases,
         config=config,
+        max_workers=max_workers,
+        sql_timeout_sec=sql_timeout_sec,
     )
 
-    output_path = output_dir / "trajectory_evaluation.jsonl"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as f:
-        for entry in out:
-            f.write(json.dumps(entry) + "\n")
-
-    logger.info("Results written to: %s", output_path)
-
     summary_stats = summarize_evaluations(out)
-    output_path_summary = output_dir / "trajectory_evaluation_summary.json"
-    with output_path_summary.open("w", encoding="utf-8") as f:
-        json.dump(summary_stats, f, indent=2)
-
-    logger.info("Summary stats written to: %s", output_path_summary)
+    if write_outputs:
+        output_path = output_path or output_dir / "trajectory_evaluation.jsonl"
+        summary_path = summary_path or output_dir / "trajectory_evaluation_summary.json"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", encoding="utf-8") as f:
+            for entry in out:
+                f.write(json.dumps(entry) + "\n")
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        with summary_path.open("w", encoding="utf-8") as f:
+            json.dump(summary_stats, f, indent=2)
+        logger.info("Results written to: %s", output_path)
+        logger.info("Summary stats written to: %s", summary_path)
     return summary_stats
 
 
@@ -401,13 +427,46 @@ eval_icl_experiment = evaluate_experiment
 
 
 def main():
-    import argparse
-
-    parser = argparse.ArgumentParser()
+    parser = ArgumentParser(description="Evaluate saved SQLSLM trajectory Parquet files.")
     parser.add_argument("output_dir", type=Path, help="Directory containing the experiment outputs to evaluate.")
+    datasets.add_parser_dataset_arguments(parser, default=None)
+    parser.add_argument(
+        "--trajectory-glob",
+        default="chunk_*.parquet",
+        help="Glob relative to output_dir for trajectory chunks (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--trajectory-path",
+        type=Path,
+        action="append",
+        help="Explicit trajectory Parquet path; repeat for multiple files. Overrides --trajectory-glob.",
+    )
+    parser.add_argument("--max-workers", type=int, default=16, help="Concurrent database evaluations.")
+    timeout = parser.add_mutually_exclusive_group()
+    timeout.add_argument("--sql-timeout", type=float, default=60.0, help="Per-query timeout in seconds.")
+    timeout.add_argument("--no-sql-timeout", dest="sql_timeout", action="store_const", const=None)
+    parser.add_argument("--output-path", type=Path, help="JSONL result path; defaults inside output_dir.")
+    parser.add_argument("--summary-path", type=Path, help="Summary JSON path; defaults inside output_dir.")
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Evaluate and print the summary without writing result files.",
+    )
     args = parser.parse_args()
 
-    evaluate_experiment(args.output_dir)
+    summary = evaluate_experiment(
+        args.output_dir,
+        dataset=args.dataset,
+        trajectory_paths=args.trajectory_path,
+        trajectory_glob=args.trajectory_glob,
+        max_workers=args.max_workers,
+        sql_timeout_sec=args.sql_timeout,
+        output_path=args.output_path,
+        summary_path=args.summary_path,
+        write_outputs=not args.no_write,
+    )
+    if args.no_write:
+        print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":
