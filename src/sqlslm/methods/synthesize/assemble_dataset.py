@@ -27,6 +27,14 @@ DEFAULT_TOKENIZER = "qwen/Qwen3.5-9B"
 SYSTEM_PROMPT = SFT_SYSTEM_PROMPT
 RE_SQL_BLOCK = re.compile(r"```sql\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 RE_REASONING_BLOCK = re.compile(r"(<reasoning\b[^>]*>)(.*?)(</reasoning>)", re.DOTALL | re.IGNORECASE)
+SYNTHESIS_ONLY_TOOL_NAMES = frozenset({"note", "note_columns", "submit", "submit_sql"})
+SYNTHESIS_ONLY_TOOL_NAME_RE = re.compile(r"\b(?:note_columns|submit_sql)\b", re.IGNORECASE)
+SYNTHESIS_ONLY_TAG_RE = re.compile(r"</?(?:note|submit)\b", re.IGNORECASE)
+NATIVE_TOOL_PROTOCOL_TAG_RE = re.compile(
+    r"</?(?:tool_call|function|parameter)\b[^>]*>",
+    re.IGNORECASE,
+)
+PARAGRAPH_SEPARATOR_RE = re.compile(r"(\n[ \t]*\n+)")
 
 
 def _percentile(values: list[int], percentile: float) -> int:
@@ -53,6 +61,76 @@ def _normalize_reasoning_whitespace(messages: list[dict[str, Any]]) -> None:
         if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
             continue
         message["content"] = RE_REASONING_BLOCK.sub(normalize_block, content)
+
+
+def _remove_synthesis_only_tool_language(messages: list[dict[str, Any]]) -> None:
+    """Drop paragraphs that expose internal terminal tool names to SFT labels.
+
+    Exact identifiers are safe to remove globally; ordinary words such as
+    "submit" may describe giving an answer or a database-domain action and are
+    deliberately retained.
+    """
+
+    def strip_paragraphs(text: str) -> str:
+        parts = PARAGRAPH_SEPARATOR_RE.split(text)
+        kept = [
+            part
+            for part in parts
+            if PARAGRAPH_SEPARATOR_RE.fullmatch(part) or not SYNTHESIS_ONLY_TOOL_NAME_RE.search(part)
+        ]
+        return re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", "".join(kept)).strip()
+
+    def clean_reasoning(match: re.Match[str]) -> str:
+        if not SYNTHESIS_ONLY_TOOL_NAME_RE.search(match.group(2)):
+            return match.group(0)
+        body = strip_paragraphs(match.group(2))
+        return f"{match.group(1)}\n{body}\n{match.group(3)}" if body else f"{match.group(1)}\n{match.group(3)}"
+
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
+            continue
+        cleaned = RE_REASONING_BLOCK.sub(clean_reasoning, content)
+        if SYNTHESIS_ONLY_TOOL_NAME_RE.search(cleaned):
+            cleaned = strip_paragraphs(cleaned)
+        message["content"] = cleaned
+
+
+def _remove_native_tool_protocol_tags(messages: list[dict[str, Any]]) -> None:
+    """Keep native tool serialization exclusively in structured ``tool_calls``.
+
+    Some synthesis responses contain orphaned Qwen tool-protocol tags inside
+    their reasoning content even though the actual call is also represented by
+    the message's structured ``tool_calls`` field. Leaving those tags in the
+    SFT label teaches the model to emit malformed tool calls as plain text.
+    """
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
+            continue
+        cleaned = NATIVE_TOOL_PROTOCOL_TAG_RE.sub("", content)
+        message["content"] = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", cleaned).strip()
+
+
+def _validate_no_synthesis_protocol(messages: list[dict[str, Any]], *, question_id: str) -> None:
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if (
+            role == "assistant"
+            and isinstance(content, str)
+            and (SYNTHESIS_ONLY_TOOL_NAME_RE.search(content) or SYNTHESIS_ONLY_TAG_RE.search(content))
+        ):
+            raise ValueError(f"Synthesis-only protocol language survived assembly for {question_id}.")
+
+        if role == "assistant" and isinstance(content, str) and NATIVE_TOOL_PROTOCOL_TAG_RE.search(content):
+            raise ValueError(f"Native tool protocol markup survived assembly for {question_id}.")
+
+        if role == "tool" and message.get("name") in SYNTHESIS_ONLY_TOOL_NAMES:
+            raise ValueError(f"Synthesis-only tool response survived assembly for {question_id}.")
+
+        for tool_call in message.get("tool_calls", []):
+            function = tool_call.get("function", tool_call)
+            if isinstance(function, dict) and function.get("name") in SYNTHESIS_ONLY_TOOL_NAMES:
+                raise ValueError(f"Synthesis-only tool call survived assembly for {question_id}.")
 
 
 def _feature_flags(results: StepResults, synthesis_dir: Path) -> tuple[bool, bool]:
@@ -210,10 +288,13 @@ def _assemble_rows(
             synthesis_dir=synthesis_dir,
         )
         _normalize_reasoning_whitespace(messages)
+        _remove_synthesis_only_tool_language(messages)
+        _remove_native_tool_protocol_tags(messages)
         assert results.step_results[-1].sql_trace is not None
         _remove_redundant_final_sql_block(messages, final_sql=results.step_results[-1].sql_trace.final_sql)
         _prepend_system_prompt(messages)
         _normalize_tool_call_arguments(messages)
+        _validate_no_synthesis_protocol(messages, question_id=question_id)
 
         feature_flags = _feature_flags(results, synthesis_dir)
         if feature_flags not in tool_schemas_by_config:
