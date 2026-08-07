@@ -189,6 +189,17 @@ def cleanup_trace(
         if m.type == "human":
             out.append(m)
         elif m.type == "ai":
+            # A prefill-format retry can leave behind the rejected response
+            # after its temporary warning has already been removed from the
+            # LangGraph state. The middleware strips that response's calls,
+            # but its provider metadata still records that it originally
+            # finished by calling a tool. It is therefore not a valid,
+            # standalone assistant turn.
+            finish_reason = m.response_metadata.get("finish_reason")
+            if finish_reason in {"tool_calls", "error"} and not m.tool_calls:
+                logger.debug("Dropping rejected AI tool-call attempt during trace cleanup")
+                continue
+
             # Provider/parser failures are represented as an AI message with
             # ``invalid_tool_calls`` but no dispatchable tool call.  The
             # synthesis driver may then request a recovery message, so
