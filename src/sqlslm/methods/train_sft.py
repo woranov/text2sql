@@ -16,6 +16,7 @@ DEFAULT_MAX_LENGTH = 25_000
 class AssistantOnlyCollator:
     tokenizer: Any
     pad_to_multiple_of: int = 8
+    include_loss_weights: bool = False
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         import torch
@@ -31,18 +32,25 @@ class AssistantOnlyCollator:
         input_ids: list[list[int]] = []
         labels: list[list[int]] = []
         attention_mask: list[list[int]] = []
+        loss_weights: list[list[float]] = []
         for feature in features:
             length = len(feature["input_ids"])
             padding = padded_length - length
             input_ids.append([*feature["input_ids"], *([pad_id] * padding)])
             labels.append([*feature["labels"], *([IGNORE_INDEX] * padding)])
             attention_mask.append([1] * length + [0] * padding)
+            if self.include_loss_weights:
+                feature_weights = feature["loss_weights"]
+                loss_weights.append([*feature_weights, *([0.0] * padding)])
 
-        return {
+        batch = {
             "input_ids": torch.tensor(input_ids, dtype=torch.long),
             "labels": torch.tensor(labels, dtype=torch.long),
             "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
         }
+        if self.include_loss_weights:
+            batch["loss_weights"] = torch.tensor(loss_weights, dtype=torch.float)
+        return batch
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -72,6 +80,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--report-to", choices=("none", "wandb"), default="none")
     parser.add_argument("--run-name", default=None, help="Optional run name used by the configured metrics reporter.")
+    parser.add_argument(
+        "--terminal-answer-loss-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "Relative SFT loss weight for the final assistant turn in every full trajectory. "
+            "Use a value greater than 1 to emphasize correct termination and final SQL without removing "
+            "tool-use supervision."
+        ),
+    )
     return parser
 
 
@@ -93,6 +111,8 @@ def main() -> None:
         raise ValueError("--save-steps must be positive.")
     if args.save_total_limit <= 0:
         raise ValueError("--save-total-limit must be positive.")
+    if args.terminal_answer_loss_weight <= 0:
+        raise ValueError("--terminal-answer-loss-weight must be positive.")
     if args.resume_from_checkpoint is not None and not args.resume_from_checkpoint.is_dir():
         raise FileNotFoundError(args.resume_from_checkpoint)
     if args.report_to == "wandb":
@@ -108,8 +128,13 @@ def main() -> None:
 
     dataset = load_dataset("json", data_files=str(args.dataset), split="train")
 
-    def prepare_row(row: dict[str, Any]) -> dict[str, list[int]]:
-        tokenized = tokenize_sft_example(tokenizer, messages=row["messages"], tools=row["tools"])
+    def prepare_row(row: dict[str, Any]) -> dict[str, list[int] | list[float]]:
+        tokenized = tokenize_sft_example(
+            tokenizer,
+            messages=row["messages"],
+            tools=row["tools"],
+            terminal_assistant_loss_weight=args.terminal_answer_loss_weight,
+        )
         assert_no_truncation(
             token_count=len(tokenized["input_ids"]),
             max_length=args.max_length,
@@ -172,13 +197,42 @@ def main() -> None:
         remove_unused_columns=True,
         dataset_kwargs={"skip_prepare_dataset": True},
     )
-    trainer = SFTTrainer(
+
+    class TerminalWeightedSFTTrainer(SFTTrainer):
+        """Apply per-token loss weights while retaining the full agent trajectory context."""
+
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+            import torch.nn.functional as F
+
+            loss_weights = inputs.pop("loss_weights")
+            labels = inputs.pop("labels")
+            outputs = model(**inputs)
+            logits = outputs.logits
+
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            shift_weights = loss_weights[..., 1:].contiguous().to(dtype=shift_logits.dtype)
+            token_loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_labels.view(-1),
+                reduction="none",
+                ignore_index=IGNORE_INDEX,
+            ).view_as(shift_labels)
+            valid_tokens = shift_labels.ne(IGNORE_INDEX).to(dtype=shift_logits.dtype)
+            loss = (token_loss * shift_weights).sum() / (shift_weights * valid_tokens).sum().clamp_min(1)
+            return (loss, outputs) if return_outputs else loss
+
+    trainer_class = TerminalWeightedSFTTrainer if args.terminal_answer_loss_weight != 1.0 else SFTTrainer
+    trainer = trainer_class(
         model=model,
         args=training_args,
         train_dataset=dataset,
         processing_class=tokenizer,
         peft_config=lora_config,
-        data_collator=AssistantOnlyCollator(tokenizer),
+        data_collator=AssistantOnlyCollator(
+            tokenizer,
+            include_loss_weights=args.terminal_answer_loss_weight != 1.0,
+        ),
     )
     trainer.train(
         resume_from_checkpoint=str(args.resume_from_checkpoint) if args.resume_from_checkpoint is not None else None
