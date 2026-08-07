@@ -117,6 +117,11 @@ def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
             flags=re.IGNORECASE,
         ).strip()
 
+    # Empty assistant messages are useful for direct structured tool calls,
+    # but an empty reasoning block is noise and teaches the model to emit one.
+    if not cleaned_text.strip():
+        return ""
+
     if wrap_in_reasoning_tags:
         cleaned_text = f"<reasoning>\n{cleaned_text}\n</reasoning>"
 
@@ -184,11 +189,27 @@ def cleanup_trace(
         if m.type == "human":
             out.append(m)
         elif m.type == "ai":
+            # Provider/parser failures are represented as an AI message with
+            # ``invalid_tool_calls`` but no dispatchable tool call.  The
+            # synthesis driver may then request a recovery message, so
+            # retaining the malformed message would create consecutive
+            # assistant turns and teach the SFT model invalid tool syntax.
+            # Keep raw traces untouched; this only affects the assembled
+            # training/evaluation trace.
+            invalid_tool_calls = getattr(m, "invalid_tool_calls", None) or []
+            if invalid_tool_calls and not m.tool_calls:
+                logger.debug("Dropping AI message containing only invalid tool calls during trace cleanup")
+                continue
+
             cleaned_content = cleanup_message(m.text)
             out.append(
                 m.model_copy(
                     update={
                         "content": cleaned_content,
+                        # If a message contains both valid and invalid calls,
+                        # preserve the valid calls but never serialize the
+                        # parser artefacts into the assembled message.
+                        "invalid_tool_calls": [],
                         "tool_calls": [
                             tool_call for tool_call in m.tool_calls if tool_call["name"] not in terminal_tools
                         ],
@@ -232,7 +253,12 @@ def cleanup_trace(
     for i, m in reversed(list(enumerate(out[:]))):
         if ((m.type == "tool" and m.status == "error") or TEMP_WARNING_CHECK(m)) and i > 0:
             out.pop(i)
-            out.pop(i - 1)
+            # Warnings/errors normally follow the assistant message that
+            # caused them.  If that message was already removed (for
+            # example, because it contained only an invalid tool call), do
+            # not accidentally remove the user's prompt as well.
+            if out[i - 1].type == "ai":
+                out.pop(i - 1)
 
     return out
 
