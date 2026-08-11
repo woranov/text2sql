@@ -62,6 +62,7 @@ class SftEvaluationConfig:
     gpu_memory_utilization: float = 0.9
     writer_chunk_size: int = 64
     max_generation_time: float = 300.0
+    num_candidates: int = 1
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -90,6 +91,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--writer-chunk-size", type=int, default=64)
     parser.add_argument("--max-generation-time", type=float, default=300.0)
+    parser.add_argument(
+        "--num-candidates",
+        type=int,
+        default=1,
+        help="Independent complete agent trajectories to generate per question.",
+    )
     return parser
 
 
@@ -107,6 +114,8 @@ def _adapter_rank(adapter: Path) -> int:
 def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWithDataset:
     """Build a vLLM experiment with the dataset attached, without running it."""
     adapter = config.adapter.resolve()
+    if config.num_candidates < 1:
+        raise ValueError("num_candidates must be positive")
     rank = _adapter_rank(adapter)
     output_dir = config.output_dir.resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -156,6 +165,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         ),
         writer_chunk_size=config.writer_chunk_size,
         dataset_name=config.dataset.name,
+        num_candidates=config.num_candidates,
     )
     examples = models.ExampleEntry.load_all(config.dataset.annotations_path)
     return experiment.with_dataset(examples)
@@ -195,6 +205,7 @@ def main() -> None:
         gpu_memory_utilization=args.gpu_memory_utilization,
         writer_chunk_size=args.writer_chunk_size,
         max_generation_time=args.max_generation_time,
+        num_candidates=args.num_candidates,
     )
     asyncio.run(run_sft_evaluation(config))
 

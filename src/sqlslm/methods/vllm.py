@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 dataset_schema = pa.schema(
     [
         pa.field("question_id", pa.string()),
+        pa.field("candidate_id", pa.int32()),
         pa.field("total_agent_turns", pa.int32()),
         pa.field(
             "messages",
@@ -213,6 +214,7 @@ class FullExperimentConfig(BaseModel):
     inference_args: InferenceArgs
     writer_chunk_size: int
     dataset_name: str
+    num_candidates: int = Field(default=1, ge=1)
     status: str = "pending"
     progress: Progress = Field(default_factory=Progress)
 
@@ -230,6 +232,7 @@ class FullExperimentConfig(BaseModel):
             config_args=self.config_args,
             inference_args=self.inference_args,
             dataset_name=self.dataset_name,
+            num_candidates=self.num_candidates,
             status=self.status,
             progress=self.progress,
             dataset=dataset,
@@ -256,7 +259,7 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
     vllm_config = experiment_config.inference_args
     dataset = experiment_config.dataset
     progress = experiment_config.progress
-    progress.total = len(dataset)
+    progress.total = len(dataset) * experiment_config.num_candidates
 
     semaphore = asyncio.Semaphore(vllm_config.max_concurrent_entries)
 
@@ -310,9 +313,9 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
     writer_chunk_size = experiment_config.writer_chunk_size
 
     current_chunk = []
-    pbar = tqdm(total=len(dataset), desc="Agent Trajectories", unit="req")
+    pbar = tqdm(total=progress.total, desc="Agent Trajectories", unit="req")
 
-    async def bounded_process(entry: models.SupportsInference):
+    async def bounded_process(entry: models.SupportsInference, candidate_id: int):
         async with semaphore:
             try:
                 result = await process_entry(
@@ -325,6 +328,7 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
                     max_generation_time=vllm_config.max_generation_time,
                     system_prompt=vllm_config.system_prompt,
                     lora_request=lora_request,
+                    candidate_id=candidate_id,
                 )
                 if result["error"]:
                     progress.failed_trajectories += 1
@@ -346,7 +350,11 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
                 current_chunk.clear()
                 save_queue.put_nowait(chunk_to_flush)
 
-    tasks = [asyncio.create_task(bounded_process(entry)) for entry in dataset]
+    tasks = [
+        asyncio.create_task(bounded_process(entry, candidate_id))
+        for entry in dataset
+        for candidate_id in range(experiment_config.num_candidates)
+    ]
     try:
         await asyncio.gather(*tasks)
         _update_status(message="completed")
@@ -390,6 +398,7 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
 
 class EntryResult(TypedDict):
     question_id: str
+    candidate_id: int
     total_agent_turns: int
     messages: list[dict[str, Any]]
     error: str | None
@@ -406,6 +415,7 @@ async def process_entry(
     max_generation_time: float | None,
     system_prompt: str,
     lora_request: LoRARequest | None = None,
+    candidate_id: int = 0,
 ) -> EntryResult:
     state = CustomState(db_env=config.db_env, search_env=config.search_env, example=example, messages=[])
     tool_parser = Qwen3CoderToolParser(
@@ -450,7 +460,7 @@ async def process_entry(
             **chat_template_kwargs,
         )
 
-        request_id = f"{question_id}_t{agent_turns}_{uuid.uuid4().hex[:4]}"
+        request_id = f"{question_id}_c{candidate_id}_t{agent_turns}_{uuid.uuid4().hex[:4]}"
 
         try:
             final_output = None
@@ -523,6 +533,7 @@ async def process_entry(
 
     return {
         "question_id": question_id,
+        "candidate_id": candidate_id,
         "total_agent_turns": agent_turns,
         "messages": messages,
         "error": error_msg,

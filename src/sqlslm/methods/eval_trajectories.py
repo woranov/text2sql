@@ -39,6 +39,7 @@ class Message(TypedDict):
 
 class DatasetRow(TypedDict):
     question_id: str
+    candidate_id: NotRequired[int]
     total_agent_turns: int
     messages: list[Message]
     error: str | None
@@ -59,6 +60,7 @@ type FailureReason = (
 class TrajectoryEval(TypedDict):
     source: str
     question_id: str
+    candidate_id: int
     difficulty: eval.Difficulty
     trajectory_error: str | None
     total_agent_turns: int
@@ -130,6 +132,7 @@ def eval_trajectory(
     result = TrajectoryEval(
         source=str(config.output_dir),
         question_id=trajectory["question_id"],
+        candidate_id=trajectory.get("candidate_id", 0),
         difficulty=ground_truth["difficulty"],
         trajectory_error=None,
         total_agent_turns=0,
@@ -226,15 +229,24 @@ def load_ground_truths(dataset: datasets.BirdDataset) -> dict[str, eval.GroundTr
     return ground_truths
 
 
-def load_trajectories(parquet_paths: Iterable[Path]) -> dict[str, DatasetRow]:
-    trajectories: dict[str, DatasetRow] = {}
+type TrajectoryKey = tuple[str, int]
+
+
+def load_trajectories(parquet_paths: Iterable[Path]) -> dict[TrajectoryKey, DatasetRow]:
+    """Load trajectories keyed by question and candidate, accepting legacy candidate-less rows."""
+    trajectories: dict[TrajectoryKey, DatasetRow] = {}
     for parquet_path in parquet_paths:
         for raw_trajectory in pq.read_table(parquet_path).to_pylist():
             trajectory = cast(DatasetRow, raw_trajectory)
             question_id = trajectory["question_id"]
-            if question_id in trajectories:
-                raise ValueError(f"Duplicate trajectory for question_id={question_id!r}.")
-            trajectories[question_id] = trajectory
+            candidate_id = trajectory.get("candidate_id", 0)
+            if not isinstance(candidate_id, int) or candidate_id < 0:
+                raise ValueError(f"Invalid candidate_id={candidate_id!r} for question_id={question_id!r}.")
+            key = (question_id, candidate_id)
+            if key in trajectories:
+                raise ValueError(f"Duplicate trajectory for question_id={question_id!r}, candidate_id={candidate_id}.")
+            trajectory["candidate_id"] = candidate_id
+            trajectories[key] = trajectory
     return trajectories
 
 
@@ -245,10 +257,12 @@ def failed_evaluation(
     source: Path,
     reason: Literal["missing_prediction", "trajectory_error"],
     error: str,
+    candidate_id: int = 0,
 ) -> TrajectoryEval:
     return TrajectoryEval(
         source=str(source),
         question_id=question_id,
+        candidate_id=candidate_id,
         difficulty=ground_truth["difficulty"],
         trajectory_error=error,
         total_agent_turns=0,
@@ -262,7 +276,7 @@ def failed_evaluation(
 
 
 def evaluate_trajectories(
-    trajectories: dict[str, DatasetRow],
+    trajectories: dict[TrajectoryKey, DatasetRow],
     *,
     ground_truths: dict[str, eval.GroundTruthResult],
     databases: datasets.BirdDatabases,
@@ -272,10 +286,13 @@ def evaluate_trajectories(
 ) -> list[TrajectoryEval]:
     if max_workers < 1:
         raise ValueError("max_workers must be positive")
-    unexpected_ids = sorted(set(trajectories) - set(ground_truths))
+    unexpected_ids = sorted({question_id for question_id, _ in trajectories} - set(ground_truths))
     if unexpected_ids:
         raise ValueError(f"Trajectories contain unexpected question IDs: {unexpected_ids[:5]}.")
 
+    expected_keys = {
+        (question_id, candidate_id) for question_id in ground_truths for candidate_id in range(config.num_candidates)
+    }
     out = [
         failed_evaluation(
             question_id=question_id,
@@ -283,8 +300,9 @@ def evaluate_trajectories(
             source=config.output_dir,
             reason="missing_prediction",
             error="No trajectory was produced for this dataset entry.",
+            candidate_id=candidate_id,
         )
-        for question_id in sorted(set(ground_truths) - set(trajectories))
+        for question_id, candidate_id in sorted(expected_keys - set(trajectories))
     ]
 
     with CrossDbPool() as db_pool, ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -297,12 +315,12 @@ def evaluate_trajectories(
                 config=config,
                 db_pool=db_pool,
                 sql_timeout_sec=sql_timeout_sec,
-            ): question_id
-            for question_id, trajectory in trajectories.items()
+            ): (question_id, candidate_id)
+            for (question_id, candidate_id), trajectory in trajectories.items()
         }
 
         for future in tqdm(as_completed(future_to_question_id), total=len(future_to_question_id), desc="Evaluating"):
-            question_id = future_to_question_id[future]
+            question_id, candidate_id = future_to_question_id[future]
             try:
                 out.append(future.result())
             except Exception as exc:
@@ -314,10 +332,11 @@ def evaluate_trajectories(
                         source=config.output_dir,
                         reason="trajectory_error",
                         error=f"Evaluation failed: {type(exc).__name__}: {exc}",
+                        candidate_id=candidate_id,
                     )
                 )
 
-    return sorted(out, key=lambda entry: entry["question_id"])
+    return sorted(out, key=lambda entry: (entry["question_id"], entry["candidate_id"]))
 
 
 def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty, dict[str, int | float]]:
