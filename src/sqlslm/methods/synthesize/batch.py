@@ -19,6 +19,7 @@ from typing import Any, Literal, TextIO
 import dotenv
 import httpx
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
+from openrouter.errors import OpenRouterError
 
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
@@ -28,7 +29,7 @@ from sqlslm.methods.synthesize.decomposition import QueryPlan
 
 from .schema_linking import run_linking_step_async
 from .schemas import Environment, LoadResultsFn, StepResults
-from .shared import ConsecutiveModelErrorLimitExceeded, load_results, persist_results
+from .shared import ConsecutiveModelErrorLimitExceeded, has_tool_call_without_reasoning, load_results, persist_results
 from .sql_generation import run_sql_gen_step_async
 
 dotenv.load_dotenv()
@@ -164,6 +165,7 @@ def _existing_accepted_outcome(*, env: Environment, question_id: str, config: Ba
         and existing is not None
         and _is_complete_trace(existing, expected_steps=len(query_plan.steps))
         and _has_bird_ex(existing)
+        and not has_tool_call_without_reasoning(existing)
     ):
         return None
 
@@ -421,7 +423,7 @@ async def _run_linking_candidate(
             error=None,
         )
 
-    except (ConsecutiveModelErrorLimitExceeded, ModelCallLimitExceededError, httpx.HTTPError) as exc:
+    except (ConsecutiveModelErrorLimitExceeded, ModelCallLimitExceededError, httpx.HTTPError, OpenRouterError) as exc:
         error = traceback.format_exc()
         logger.warning("[%s] Schema-linking candidate %s failed: %s", question_id, label, exc)
         print(f"Schema-linking candidate {label} failed.\n{error}", end="")
@@ -475,7 +477,7 @@ async def _run_completion_candidate(
             error=None,
         )
 
-    except (ConsecutiveModelErrorLimitExceeded, ModelCallLimitExceededError, httpx.HTTPError) as exc:
+    except (ConsecutiveModelErrorLimitExceeded, ModelCallLimitExceededError, httpx.HTTPError, OpenRouterError) as exc:
         error = traceback.format_exc()
         logger.warning("[%s] Completion candidate %s failed: %s", question_id, label, exc)
         print(f"Completion candidate {label} failed.\n{error}", end="")
@@ -563,6 +565,19 @@ async def _process_question(
             best_completion.model,
             best_completion.score,
         )
+
+        if has_tool_call_without_reasoning(best_completion.results):
+            logger.warning("[%s] Rejected trace: tool call without reasoning", question_id)
+            return QuestionRunOutcome(
+                question_id=question_id,
+                status="rejected",
+                model=best_completion.model,
+                linking_score=best_linking.score,
+                completion_score=best_completion.score,
+                linking_attempts=len(linking_attempts),
+                completion_attempts=len(completion_attempts),
+                rejection_reason="tool_call_without_reasoning",
+            )
 
         if not _has_bird_ex(best_completion.results):
             logger.warning("[%s] Rejected trace: final SQL does not satisfy BIRD EX", question_id)
@@ -692,6 +707,15 @@ async def batch_generate_traces_async(
         question_id: logs_dir / f"{question_id.replace('/', '_').replace(' ', '_')}.log"
         for question_id in resolved_question_ids
     }
+    outcome_persist_lock = asyncio.Lock()
+
+    async def persist_one(outcome: QuestionRunOutcome) -> QuestionRunOutcome:
+        # A long synthesis invocation can be interrupted between questions.
+        # Persist every completed result immediately instead of losing the
+        # whole invocation's progress at the final manifest write.
+        async with outcome_persist_lock:
+            _persist_outcomes([outcome], output_dir)
+        return outcome
 
     async def run_one(question_id: str) -> QuestionRunOutcome:
         log_path = question_log_paths[question_id]
@@ -701,13 +725,13 @@ async def batch_generate_traces_async(
         ):
             if isinstance(previous_model := previous.get("model"), str):
                 existing_outcome.model = previous_model
-            return existing_outcome
+            return await persist_one(existing_outcome)
         if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=cfg):
             if isinstance(previous_model := previous.get("model"), str):
                 existing_outcome.model = previous_model
             if log_path.exists():
                 existing_outcome.log_path = str(log_path.relative_to(output_dir))
-            return existing_outcome
+            return await persist_one(existing_outcome)
 
         with log_path.open("w", encoding="utf-8", buffering=1) as log_file:
             token = _TASK_STDOUT.set(log_file)
@@ -728,10 +752,18 @@ async def batch_generate_traces_async(
                     finally:
                         question_db_env.close()
                 outcome.log_path = str(log_path.relative_to(output_dir))
-                return outcome
-            except BaseException:
+                return await persist_one(outcome)
+            except Exception as exc:
                 traceback.print_exc(file=log_file)
-                raise
+                return await persist_one(
+                    QuestionRunOutcome(
+                        question_id=question_id,
+                        status="failed",
+                        model=cfg.model,
+                        error="".join(traceback.format_exception(exc)),
+                        log_path=str(log_path.relative_to(output_dir)),
+                    )
+                )
             finally:
                 _TASK_STDOUT.reset(token)
 
@@ -744,7 +776,7 @@ async def batch_generate_traces_async(
     failures: list[tuple[str, BaseException]] = []
     with _route_task_stdout(silence_fallback=cfg.silence_worker_output):
         try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            done, pending = await asyncio.wait(tasks)
             failures = [
                 (tasks[task], error) for task in done if not task.cancelled() if (error := task.exception()) is not None
             ]
