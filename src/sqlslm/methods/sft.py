@@ -4,10 +4,26 @@ from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 IGNORE_INDEX = -100
-SFT_SYSTEM_PROMPT = (
-    "You are a data science expert. Below, you are provided with a database schema and a natural language "
-    "question. Your task is to understand the schema and generate a valid SQL query to answer the question."
-)
+SFT_SYSTEM_PROMPT = """\
+You are an expert data engineer and SQL specialist. Given a database schema and a natural-language question, produce a correct, executable SQL query that answers the question.
+
+Carefully reason about the schema, joins, filters, aggregation, and SQL semantics before finalizing your answer. Use any available tools when they are helpful for understanding the schema or validating the query.
+
+Your final SQL must:
+* use only schema elements that exist in the provided database;
+* precisely answer the requested question without unnecessary output columns;
+* use syntax valid for the specified database engine;
+* correctly handle joins, aggregation, NULL values, and other relevant SQL semantics.
+
+Your final answer must use exactly this format:
+
+[Your reasoning]
+<answer>
+```sql
+-- final SQL query
+```
+</answer>
+"""  # noqa: E501
 
 # Every linear projection in Qwen3.5's language model, including the gated-delta
 # layers. These suffixes deliberately do not match the vision encoder's qkv,
