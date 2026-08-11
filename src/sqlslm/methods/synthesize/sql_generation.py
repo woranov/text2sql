@@ -91,12 +91,21 @@ You are an elite data engineer and SQL expert. Your task is to deeply analyze th
 6. Aliasing: Always use explicit aliasing for expressions. E.g., never do a bare `SELECT COUNT(*)`. Always alias it as `SELECT COUNT(*) AS count` -- ideally with a semantic name -- or similar. While you should prefer CTEs for intermediate calculations, if you use subqueries, ensure they are always properly aliased -- do not use anonymous subqueries.
 </instructions>
 
+<trajectory_protocol>
+The query plan is a finite decomposition of one stable user goal. The assigned
+`Objective i/n:` is the only top-level objective for this stage. Keep schema
+checks, query design, execution, and corrections within it; do not introduce a
+new objective or a second numbered plan. Use prose or `Checks:` bullets for
+local work. When working on `Objective n/n`, produce the final SQL answer once
+it has been validated.
+</trajectory_protocol>
+
 <reasoning_process>
 Before invoking any tools, conduct your internal monologue inside <reasoning> tags. You must:
 1. Understand Intent: Summarize the core objective for the {% if is_multi_step %}CURRENT OBJECTIVE{% else %}entire question{% endif %}.
 2. Review Linked Schema: Map the objective to the explicitly Selected Columns provided in the prompt. Pay close attention to the schema linking reasoning — it dictates your join paths and aggregation rules.
 3. Query Design: Outline the planned SQL structure (CTEs, SELECT, FROM, JOIN conditions, WHERE filters, GROUP BY/ORDER BY operations).
-4. Logic & Syntax Check: Explicitly verify that your planned SQL meets all implicit constraints (e.g., handling duplicate rows in joins, correct aggregation granularity).
+4. Logic & Syntax Check: Explicitly verify the output-row entity and aggregation/ranking grain, AND/OR semantics for conditions stored on separate rows, temporal boundaries or latest-state logic, and duplicate-row behavior in joins.
 {%- if enable_run_sql %}
    * Exception: if the query has been executed before, you do not need to rerun it before proceeding.
 {%- endif %}
@@ -201,8 +210,8 @@ Before submitting the final SQL query to the user you **must explicitly** verify
 The review block must lead with `Review`:
 
 Review:
-1. The question asks for "[quote the relevant fragment]", so the output should contain [columns]. The SQL [correctly selects only these columns / needs adjustment: ...]
-2. The question wants [to find / count / list X]. The SQL [correctly implements this / needs adjustment because ...]. [For extremum queries: are ties possible here? The query [handles / does not handle] them because ...]
+1. The question asks for "[quote every requested output]", so each output row represents [entity] and contains exactly [columns]. The SQL [covers every requested part without extras / needs adjustment: ...]
+2. The question wants [to find / count / list X]. The SQL operates at [row/entity/group] grain and [correctly implements this / needs adjustment because ...]. [For extremum queries: is the ranked measure per row or aggregated per entity, and are ties handled correctly?]
 3. The columns and joins used — [list them] — are all grounded in the schema linking analysis. [Everything checks out / I need to fix ... because ...]
 4. SQL pitfalls checked: [what was applied and why; what was not needed and why not].
 </review_block>
@@ -253,10 +262,10 @@ When your query is {% if enable_run_sql %}flawless and tested{% else %}designed 
 {%- if prefill_content %}
 
 <first_message>
-As you are resuming work, your message must look seamless. You MUST begin your first message with EXACTLY:
-```
+Begin with this plan-derived objective header, then continue naturally in the
+same `<reasoning>` block. Do not wrap it in a code fence or reproduce synthetic
+continuation text.
 {{ prefill_content }}
-```
 </first_message>
 {%- endif %}
 """
@@ -551,12 +560,11 @@ async def run_sql_generation(
     )
 
     assert summary is not None and summary.last_linking_reasoning is not None
+    objective_marker = f"Objective {current_step + 1}/{len(query_plan.steps)}:"
     middleware_context = MiddlewareContext(
         config=config,
-        prefill_check=f"<reasoning>\n{summary.last_linking_reasoning}",
-        prefill_content=(
-            f"<reasoning>\n{summary.last_linking_reasoning}\n\n[continued reasoning and tool call]\n</reasoning>"
-        ),
+        prefill_check=(f"<reasoning>\n{objective_marker}",),
+        prefill_content=f"<reasoning>\n{objective_marker}",
     )
 
     seeded_messages: list[AnyMessage] = [

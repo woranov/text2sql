@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import warnings
@@ -65,7 +66,7 @@ CLEANUP_RE = re.compile(
 
       # 3. Clean up natural language leaks (stops at end of sentence or line)
       # Using \s+ because literal spaces are ignored by re.VERBOSE
-    | \s*\b(?:let\s+me|i\s+will)[^\.\n]*(?:note|proceed|overrule|submit)[^\.\n]*\.?
+    | \s*\b(?:let\s+me|i\s+will)[^\.\n]*(?:note|proceed|overrule|submit)\b[^\.\n]*\.?
     | \s*\bi\s+am\s+confident\s+this\s+is\s+the\s+complete\s+set\s+of\s+columns[^\.\n]*\.?
 
       # 4. Clean up bad repetition of system instructions ("[continued reasoning]")
@@ -88,9 +89,30 @@ RE_REASONING = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 RE_WARNING_PREFILL = re.compile(
-    r"```\s*(<reasoning\b[^>]*>.*?</reasoning>)\s*```",
+    r"(?:BEGIN\s+REQUIRED\s+PREFIX\s*(<reasoning\b[^>]*>[\s\S]*?)\s*END\s+REQUIRED\s+PREFIX)"
+    r"|(?:```\s*(<reasoning\b[^>]*>.*?</reasoning>)\s*```)",
     re.DOTALL | re.IGNORECASE,
 )
+
+
+def has_nonempty_reasoning(message: AnyMessage) -> bool:
+    """Return whether a message contains visible reasoning suitable for SFT."""
+    return any(match.group(1).strip() for match in RE_REASONING.finditer(message.text))
+
+
+def has_tool_call_without_reasoning(results: StepResults) -> bool:
+    """Detect tool calls that would teach the model to act without reasoning."""
+    for step_result in results.step_results:
+        traces = [step_result.linking_trace]
+        if step_result.sql_trace is not None:
+            traces.append(step_result.sql_trace)
+        if any(
+            message.type == "ai" and message.tool_calls and not has_nonempty_reasoning(message)
+            for trace in traces
+            for message in trace.messages
+        ):
+            return True
+    return False
 
 
 def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
@@ -128,13 +150,48 @@ def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
     return cleaned_text
 
 
-def _warning_prefill_content(warning: AnyMessage) -> str | None:
-    """Extract the reasoning prefix that a prefill warning asked the model to repeat."""
+def _warning_prefill_raw_content(warning: AnyMessage) -> str | None:
+    """Extract the exact prefix a prefill warning asked the model to repeat."""
     match = RE_WARNING_PREFILL.search(warning.text)
     if match is None:
         return None
 
-    return cleanup_message(match.group(1), wrap_in_reasoning_tags=False)
+    return next(group for group in match.groups() if group is not None).strip()
+
+
+def _warning_prefill_content(warning: AnyMessage) -> str | None:
+    """Extract a prefill warning's prefix in the form retained by assembly."""
+    raw_prefill = _warning_prefill_raw_content(warning)
+    if raw_prefill is None:
+        return None
+
+    return cleanup_message(raw_prefill, wrap_in_reasoning_tags=False)
+
+
+def _response_requires_prefill(messages: Sequence[AnyMessage]) -> bool:
+    """Whether the latest assistant response is initial or an explicit prefill retry."""
+    if len(messages) == 2:
+        return True
+
+    return len(messages) >= 2 and messages[-2].type == "human" and messages[-2].name == TEMP_WARNING_MAKE("prefill")
+
+
+def _matches_prefill_check(text: str, check: str | tuple[str, ...]) -> bool:
+    """Match a legacy literal prefix or ordered, short protocol markers."""
+    candidate = text.strip()
+    if isinstance(check, str):
+        return candidate.startswith(check.strip())
+
+    if not check or not candidate.startswith(check[0]):
+        return False
+
+    cursor = len(check[0])
+    for marker in check[1:]:
+        position = candidate.find(marker, cursor)
+        if position < 0:
+            return False
+        cursor = position + len(marker)
+    return True
 
 
 def _normalize_reasoning_line(line: str) -> str:
@@ -177,12 +234,63 @@ def _strip_repeated_prefill(message: AnyMessage, prefill: str) -> AnyMessage:
 TERMINAL_TOOLS = frozenset({"note_columns", "submit_sql"})
 
 
+def _tool_call_signature(message: AnyMessage) -> tuple[tuple[str, str], ...] | None:
+    """Return a stable signature for an assistant's dispatchable tool calls."""
+    if message.type != "ai" or not message.tool_calls:
+        return None
+
+    return tuple(
+        (
+            str(call.get("name", "")),
+            json.dumps(call.get("args", {}), sort_keys=True, separators=(",", ":")),
+        )
+        for call in message.tool_calls
+    )
+
+
+def _deduplicate_exact_tool_pairs(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
+    """Drop literal assistant/tool retries while preserving the first pair.
+
+    The synthesis middleware can persist an identical retry pair more than once.
+    We only remove the later pair when all of the following are identical within
+    the same trace: assistant tool-call signatures, cleaned assistant text, and
+    tool result text. This deliberately does not collapse merely similar
+    reasoning or repeated queries whose result differs.
+    """
+    out = list(messages)
+    i = 0
+    removed = 0
+    seen: set[tuple[tuple[tuple[str, str], ...], str, str]] = set()
+    while i + 1 < len(out):
+        assistant, tool = out[i : i + 2]
+        signature = _tool_call_signature(assistant)
+        if signature is not None and tool.type == "tool":
+            key = (
+                signature,
+                cleanup_message(assistant.text, wrap_in_reasoning_tags=False),
+                tool.text,
+            )
+            if key in seen:
+                del out[i : i + 2]
+                removed += 1
+                continue
+            seen.add(key)
+        i += 1
+
+    if removed:
+        logger.info("Removed %d exact duplicate assistant/tool retry pair(s)", removed)
+    return out
+
+
 def cleanup_trace(
     messages: Sequence[AnyMessage],
     terminal_tools: Collection[str] = TERMINAL_TOOLS,
     *,
     preserve_initial_warning_prefill: bool = True,
 ) -> list[AnyMessage]:
+    # Do this before stripping terminal tools or retry warnings so the raw
+    # assistant/tool pair remains recognizable.
+    messages = _deduplicate_exact_tool_pairs(messages)
     out: list[AnyMessage] = []
 
     for m in messages:
@@ -274,6 +382,148 @@ def cleanup_trace(
     return out
 
 
+def _protocol_header(plan: QueryPlan, step_idx: int) -> str:
+    total_steps = len(plan.steps)
+    objective = f"Objective {step_idx + 1}/{total_steps}: {plan.steps[step_idx].fixed_step_initial_thought}"
+    if step_idx == 0 and total_steps > 1:
+        return f"Goal: {plan.question}\n\nPlan:\n{plan.fixed_prose}\n\n{objective}"
+    if step_idx == 0:
+        return f"Goal: {plan.fixed_prose}\n\n{objective}"
+    return objective
+
+
+def _strip_repeated_stage_headers(
+    messages: list[AnyMessage],
+    plan: QueryPlan,
+    step_idx: int,
+    *,
+    keep_first: bool,
+) -> list[AnyMessage]:
+    """Keep one stage header while preserving retry reasoning and tool calls."""
+    marker = f"Objective {step_idx + 1}/{len(plan.steps)}:"
+    seen = not keep_first
+    for index, message in enumerate(messages):
+        if message.type != "ai" or marker not in message.text:
+            continue
+        if not seen:
+            seen = True
+            continue
+        content = re.sub(
+            rf"(<reasoning\b[^>]*>\s*){re.escape(marker)}\s*",
+            r"\1",
+            message.text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        messages[index] = message.model_copy(update={"content": content})
+    return messages
+
+
+def _normalize_stage_protocol(messages: list[AnyMessage], plan: QueryPlan, step_idx: int) -> list[AnyMessage]:
+    """Add plan-derived stage structure without guessing at teacher reasoning."""
+    if step_idx > 0:
+        # A trace can contain the same carried-forward transition in several
+        # retry messages. Canonicalize every occurrence, not only the first
+        # one, otherwise a later retry can reintroduce ``New Objective:``.
+        marker = f"Objective {step_idx + 1}/{len(plan.steps)}:"
+        legacy_replaced_indices: set[int] = set()
+        for index, message in enumerate(messages):
+            if message.type != "ai":
+                continue
+            content = re.sub(
+                r"(^|\n)New Objective:\s*",
+                lambda match: f"{match.group(1)}{marker} ",
+                message.text,
+                flags=re.IGNORECASE,
+            )
+            if content != message.text:
+                messages[index] = message.model_copy(update={"content": content})
+                legacy_replaced_indices.add(index)
+    else:
+        legacy_replaced_indices = set()
+
+    for index, message in enumerate(messages):
+        if message.type != "ai" or not has_nonempty_reasoning(message):
+            continue
+
+        if index in legacy_replaced_indices:
+            continue
+
+        content = message.text
+        thought = plan.steps[step_idx].fixed_step_initial_thought
+        if step_idx == 0:
+            legacy_prefix = f"<reasoning>\n{plan.fixed_prose}\n\nObjective: {thought}"
+            if content.startswith(legacy_prefix):
+                content = "<reasoning>" + content[len(legacy_prefix) :]
+        else:
+            # Treat this as a structural transition rather than matching the
+            # generated thought verbatim: historical teacher retries often
+            # paraphrased the plan before emitting it.
+            legacy_heading = re.search(r"(?:^|\n)New Objective:\s*", content, re.IGNORECASE)
+            # Historical retries occasionally continued the *previous* SQL
+            # generation response before reaching the injected transition.
+            # Replacing the heading in place would put that completed
+            # Historical retries can contain a completed Objective N-1
+            # validation followed by the Objective N transition and tool
+            # call. Keep that one assistant turn intact: splitting it would
+            # create adjacent assistant messages, while prepending the new
+            # header reverses the causal order. Only canonicalize the
+            # transition label in place.
+            if legacy_heading is not None:
+                content = (
+                    content[: legacy_heading.start()]
+                    + f"\nObjective {step_idx + 1}/{len(plan.steps)}: "
+                    + content[legacy_heading.end() :].lstrip()
+                )
+                messages[index] = message.model_copy(update={"content": content})
+                return messages
+
+        reasoning_start = content.find(">") + 1
+        if reasoning_start <= 0:
+            return messages
+        header = _protocol_header(plan, step_idx)
+        body = content[reasoning_start:].lstrip("\n")
+        if not body.startswith(header):
+            # SQL-stage prefills historically supplied only ``Objective i/n:``
+            # while linking supplied the full thought. Normalize either form
+            # to one canonical header rather than stacking both.
+            marker = f"Objective {step_idx + 1}/{len(plan.steps)}:"
+            body = re.sub(rf"^{re.escape(marker)}\s*", "", body, count=1)
+            content = content[:reasoning_start] + f"\n{header}\n\n" + body
+        messages[index] = message.model_copy(update={"content": content})
+        break
+    return _strip_repeated_stage_headers(messages, plan, step_idx, keep_first=True)
+
+
+def _merge_adjacent_assistant_reasoning(
+    previous: AIMessage, current: AIMessage, *, deduplicate: bool = True
+) -> AIMessage:
+    """Join stage conclusions without serializing consecutive assistant turns."""
+    previous_content = previous.text.rstrip()
+    current_content = current.text.lstrip()
+    previous_content = re.sub(r"\s*</reasoning>\s*$", "", previous_content, flags=re.IGNORECASE)
+    current_content = re.sub(r"^<reasoning\b[^>]*>\s*", "", current_content, flags=re.IGNORECASE)
+    # Retry/context messages often contain the complete previous response plus
+    # an appended transition. Prefer that longer prefix-compatible message;
+    # blindly concatenating would duplicate the entire SQL summary.
+    if not deduplicate:
+        content = f"{previous_content}\n\n{current_content}"
+    else:
+        previous_key = re.sub(r"^<reasoning\b[^>]*>\s*", "", previous_content, flags=re.IGNORECASE).strip()
+        current_key = current_content.strip()
+        if current_key.startswith(previous_key):
+            content = (
+                f"<reasoning>\n{current_content}"
+                if previous.text.lstrip().lower().startswith("<reasoning")
+                else current_content
+            )
+        elif previous_key.startswith(current_key):
+            content = previous_content
+        else:
+            content = f"{previous_content}\n\n{current_content}"
+    return current.model_copy(update={"content": content})
+
+
 class LiveCleanupMiddleware[StateT: AgentState](AgentMiddleware[StateT, MiddlewareContext]):
     @override
     async def abefore_model(self, state: StateT, runtime: Runtime[MiddlewareContext]) -> dict[str, Any]:
@@ -348,12 +598,7 @@ class LiveCleanupMiddleware[StateT: AgentState](AgentMiddleware[StateT, Middlewa
             prefill_content = runtime.context.prefill_content or runtime.context.prefill_check
             prefill_check = runtime.context.prefill_check or runtime.context.prefill_content
 
-            if not prefill_content:
-                return {}
-
-            assert prefill_check is not None
-
-            if len(state["messages"]) != 2:
+            if not prefill_content or not prefill_check:
                 return {}
 
             ai_message = state["messages"][-1]
@@ -362,7 +607,10 @@ class LiveCleanupMiddleware[StateT: AgentState](AgentMiddleware[StateT, Middlewa
                 logger.warning("Expected last message to be AIMessage, but got %s", ai_message.type)
                 return {}
 
-            if not ai_message.text.strip().startswith(prefill_check.strip()):
+            if not _response_requires_prefill(state["messages"]):
+                return {}
+
+            if not _matches_prefill_check(ai_message.text, prefill_check):
                 warning_message = HumanMessage(
                     content=(
                         "**System Error:** You did not follow the required prefix in your last message. "
@@ -383,7 +631,26 @@ class LiveCleanupMiddleware[StateT: AgentState](AgentMiddleware[StateT, Middlewa
 
             return {}
 
-        return _fix_prefill()
+        def _fix_tool_call_without_reasoning() -> dict[str, Any]:
+            ai_message = state["messages"][-1]
+            if ai_message.type != "ai" or not ai_message.tool_calls or has_nonempty_reasoning(ai_message):
+                return {}
+
+            return {
+                "messages": [
+                    ai_message.model_copy(update={"tool_calls": []}),
+                    HumanMessage(
+                        content=(
+                            "**System Error:** Your last message called a tool without any reasoning. "
+                            "Retry the response with a non-empty `<reasoning>...</reasoning>` block that "
+                            "explains why the tool call is needed, followed by the structured tool call."
+                        ),
+                        name=TEMP_WARNING_MAKE("bad_format"),
+                    ),
+                ]
+            }
+
+        return _fix_prefill() or _fix_tool_call_without_reasoning()
 
 
 SQL_RE = re.compile(r"```sql\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -738,17 +1005,83 @@ def assemble_final_trace(results: StepResults) -> list[AnyMessage]:
         assert linking_messages and linking_messages[0].type == "human"
         assert sql_messages and sql_messages[0].type == "human"
 
-        if out:
-            # The prior SQL trace ends with its submission reasoning. The next
-            # linking/SQL pair resumes from its tool context instead.
-            out.pop()
-            out.extend(linking_messages[1:-1])
+        retained_linking_messages = linking_messages[:-1] if is_initial_trace else linking_messages[1:-1]
+        if any(message.type == "ai" and has_nonempty_reasoning(message) for message in retained_linking_messages):
+            linking_messages = _normalize_stage_protocol(linking_messages, results.query_plan, step_result.step_idx)
+            sql_messages = _strip_repeated_stage_headers(
+                sql_messages, results.query_plan, step_result.step_idx, keep_first=False
+            )
+        else:
+            sql_messages = _normalize_stage_protocol(sql_messages, results.query_plan, step_result.step_idx)
+            if results.enable_run_sql and any(
+                message.type == "ai" and re.search(r"(?:^|\n)New Objective:\s*", message.text, re.IGNORECASE)
+                for message in linking_messages
+            ):
+                # Carried-forward linking context can contain the historical
+                # transition label even when its SQL-stage counterpart was
+                # normalized. Canonicalize that label in place before merging
+                # the context with the next tool-calling message.
+                linking_messages = _normalize_stage_protocol(linking_messages, results.query_plan, step_result.step_idx)
+            else:
+                linking_messages = _strip_repeated_stage_headers(
+                    linking_messages, results.query_plan, step_result.step_idx, keep_first=False
+                )
+            if any(
+                message.type == "ai"
+                and f"Objective {step_result.step_idx + 1}/{len(results.query_plan.steps)}:" in message.text
+                for message in linking_messages[1:]
+            ):
+                # The linking context already carries this stage transition;
+                # keep the SQL continuation's reasoning but remove its second
+                # copy of the header.
+                sql_messages = _strip_repeated_stage_headers(
+                    sql_messages, results.query_plan, step_result.step_idx, keep_first=False
+                )
+
+        if out and not results.enable_run_sql:
+            # Without run_sql, each decomposition stage commonly ends in an
+            # assistant-only conclusion. Dropping that conclusion makes all
+            # intermediate objectives disappear; retaining it verbatim would
+            # create consecutive assistant turns. Merge it with the next
+            # stage's first assistant response instead.
+            incoming_messages = linking_messages[1:-1] + sql_messages[1:]
+            if (
+                incoming_messages
+                and out[-1].type == "ai"
+                and incoming_messages[0].type == "ai"
+                and not out[-1].tool_calls
+            ):
+                out[-1] = _merge_adjacent_assistant_reasoning(out[-1], incoming_messages[0], deduplicate=False)
+                incoming_messages = incoming_messages[1:]
+            out.extend(incoming_messages)
+        elif out:
+            # Keep the prior stage's final SQL summary.  Later linking traces
+            # commonly begin by replaying that same summary as context; the
+            # old implementation popped it and then sliced it away, silently
+            # swallowing the completed-stage reasoning before the transition.
+            linking_body = linking_messages[1:]
+            if linking_body and out[-1].type == "ai" and not out[-1].tool_calls and linking_body[0].type == "ai":
+                if out[-1].text.strip() == linking_body[0].text.strip():
+                    linking_body = linking_body[1:]
+                else:
+                    out[-1] = _merge_adjacent_assistant_reasoning(out[-1], linking_body[0])
+                    linking_body = linking_body[1:]
+            out.extend(linking_body)
         else:
             # Keep only the initial question-bearing prompt, never the prompts
             # injected internally at later decomposition stages.
             out.extend(linking_messages[:-1])
 
-        out.extend(sql_messages[1:])
+        if is_initial_trace or results.enable_run_sql:
+            sql_body = sql_messages[1:]
+            # A later SQL stage starts with the next objective's assistant
+            # message.  If the prior stage ended with its final summary, fold
+            # that summary into this tool-calling message instead of emitting
+            # two consecutive assistant turns (or dropping the summary).
+            if out and sql_body and out[-1].type == "ai" and not out[-1].tool_calls and sql_body[0].type == "ai":
+                out[-1] = _merge_adjacent_assistant_reasoning(out[-1], sql_body[0])
+                sql_body = sql_body[1:]
+            out.extend(sql_body)
         final_sql = step_result.sql_trace.final_sql
 
     assert final_sql is not None

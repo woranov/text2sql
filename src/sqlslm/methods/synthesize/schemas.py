@@ -28,7 +28,7 @@ class BaseSynthesisState(AgentState):
 
 @dataclass(kw_only=True)
 class MiddlewareContext:
-    prefill_check: str | None = None
+    prefill_check: str | tuple[str, ...] | None = None
     prefill_content: str | None = None
     config: Config
 

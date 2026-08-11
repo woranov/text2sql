@@ -63,6 +63,24 @@ from .shared import (
 
 logger = logging.getLogger(__name__)
 
+
+def _objective_prefill(plan: QueryPlan, step_idx: int) -> tuple[tuple[str, ...], str]:
+    """Build the stable, plan-derived protocol header for one linking stage."""
+    total_steps = len(plan.steps)
+    step = plan.steps[step_idx]
+    objective = f"Objective {step_idx + 1}/{total_steps}: {step.fixed_step_initial_thought}"
+
+    if step_idx == 0 and total_steps > 1:
+        content = f"<reasoning>\nGoal: {plan.question}\n\nPlan:\n{plan.fixed_prose}\n\n{objective}"
+        return ("<reasoning>\nGoal:", "Plan:\n", f"Objective 1/{total_steps}:"), content
+    if step_idx == 0:
+        content = f"<reasoning>\nGoal: {plan.fixed_prose}\n\n{objective}"
+        return ("<reasoning>\nGoal:", "Objective 1/1:"), content
+
+    content = f"<reasoning>\n{objective}"
+    return (f"<reasoning>\nObjective {step_idx + 1}/{total_steps}:",), content
+
+
 dotenv.load_dotenv()
 
 
@@ -89,6 +107,17 @@ You are an elite data engineer and SQL expert. Your task is to deeply analyze da
 {% endif %}
 </instructions>
 
+<trajectory_protocol>
+The supplied query plan is a finite decomposition of one stable user goal.
+For a multi-step plan, naturally open the first reasoning turn with `Goal:`,
+then `Plan:`, then `Objective 1/n:`. For a single-step plan, use `Goal:` then
+`Objective 1/1:` without a plan section. Later stages begin with their assigned
+`Objective i/n:`. Treat schema searches, validation queries, and tool calls as
+work within that objective, not as new objectives or a second numbered plan.
+Use `Checks:` bullets or prose for local work. After `Objective n/n`, finish
+the requested result rather than starting another objective.
+</trajectory_protocol>
+
 <reasoning_process>
 Before invoking any tools, conduct your internal monologue inside `<reasoning>` tags. You must:
 {% if is_multi_step %}
@@ -99,8 +128,11 @@ Before invoking any tools, conduct your internal monologue inside `<reasoning>` 
 2. Parse Evidence First (CRITICAL): Before forming any assumptions about which columns to search, exhaustively parse every clause in the provided evidence. Evidence is authoritative — it overrides domain intuition entirely. For each clause, extract the exact column mapping it implies. Only after this pass do you proceed to schema exploration for concepts not covered by the evidence.
 3. Map Entities & Compound Logic: For each domain/concept{% if is_multi_step %} in this objective{% endif %}, plan the exact JOIN paths and filters needed. Critically parse tool observations for compound business logic. If a definition requires multiple constraints, list all required columns.
 4. Anticipate SQL Requirements: Apply <schema_linking_rules> explicitly. For each identified concept, ask:
+   - What entity should one output row represent, and what entity is being counted, averaged, or ranked? For extrema, is the ranking measure a single row value or an aggregate per entity?
    - Is this a ratio/percentage column? → also extract the count denominator or the associated count for weighted averages.
    - Is this an extremum query? → extract the ranking column even if not in SELECT.
+   - Do conditions stored on separate rows need intersection (all/both) or union (any/either) by a stable entity ID?
+   - Does temporal wording imply an inclusive/exclusive boundary or the current/latest state? → extract the history and ordering columns needed to express it.
    - Will any column be used in a negative or exclusion filter? → note its nullability and whether NULL rows should be included.
    - Are there join paths? → extract all intermediate PKs and FKs.
 5. Self-Correct: If you realize an assumption is wrong, or if{% if enable_run_sql %} a verification query returns zero rows or{% endif %} evidence contradicts your column choice, treat this as a definitive signal that an assumption is incorrect — not as confirmation that the data is absent. The question has a valid answer in this database. Re-examine your column choices, cross-check against the evidence, and pivot before concluding your exploration.
@@ -225,10 +257,13 @@ I must not forget to end my reasoning with the following exact string on its own
 </task_context>
 {%- if prefill_content %}
 
-You MUST begin your first message with EXACTLY:
-```
+<first_message>
+Begin your first reasoning message with this plan-derived protocol header, then
+continue naturally in the same `<reasoning>` block. It is not a quoted block:
+do not add a code fence, a second reasoning block, or synthetic continuation
+text around it.
 {{ prefill_content }}
-```
+</first_message>
 {%- endif %}
 """
 
@@ -542,29 +577,12 @@ async def run_schema_linking(
         summary=summary,
     )
 
-    # if len(query_plan.steps) > 1:
-    if current_step == 0:
-        step = query_plan.steps[state["current_step"]]
-        middleware_context = MiddlewareContext(
-            config=config,
-            prefill_check=f"<reasoning>\n{query_plan.fixed_prose}",
-            prefill_content=(
-                f"<reasoning>\n"
-                f"{query_plan.fixed_prose}\n\nObjective: {step.fixed_step_initial_thought}\n[continued reasoning]\n"
-                f"</reasoning>"
-            ),
-        )
-    else:
-        assert summary is not None and summary.last_sql_reasoning is not None
-        step = query_plan.steps[state["current_step"]]
-        middleware_context = MiddlewareContext(
-            config=config,
-            prefill_check=f"<reasoning>\n{summary.last_sql_reasoning}",
-            prefill_content=(
-                f"<reasoning>\n{summary.last_sql_reasoning}\n\nNew Objective: {step.fixed_step_initial_thought}\n"
-                "[continued reasoning]\n</reasoning>"
-            ),
-        )
+    prefill_check, prefill_header = _objective_prefill(query_plan, current_step)
+    middleware_context = MiddlewareContext(
+        config=config,
+        prefill_check=prefill_check,
+        prefill_content=prefill_header,
+    )
     # else:
     #     middleware_context = MiddlewareContext(config=config)
 
