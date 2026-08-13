@@ -11,12 +11,13 @@ from typing import TYPE_CHECKING, Literal, cast
 from sqlslm import models
 from sqlslm.bird import datasets
 from sqlslm.methods.config import ConfigArgs
-from sqlslm.methods.sft import SFT_SYSTEM_PROMPT
+from sqlslm.methods.sft import SFT_SYSTEM_PROMPT, render_comprehensive_eval_system_prompt
 
 if TYPE_CHECKING:
     from sqlslm.methods.vllm import FullExperimentConfigWithDataset
 
 Condition = Literal["all-tools", "schema-only", "sql-only", "no-tools"]
+PromptPreset = Literal["sft", "comprehensive"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +55,8 @@ class SftEvaluationConfig:
     condition: Condition
     model: str = "qwen/Qwen3.5-9B"
     include_evidence: bool = False
-    system_prompt: str = SFT_SYSTEM_PROMPT
+    system_prompt: str | None = None
+    system_prompt_preset: PromptPreset = "sft"
     max_turns: int = 10
     max_model_len: int = 32_768
     max_concurrent_entries: int = 16
@@ -81,6 +83,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Include BIRD evidence in the user prompt. Disabled by default to match the assembled SFT data.",
+    )
+    parser.add_argument(
+        "--system-prompt-preset",
+        choices=("sft", "comprehensive"),
+        default="sft",
+        help="Built-in system prompt. A prompt file, when supplied, overrides this preset.",
     )
     parser.add_argument(
         "--system-prompt-file",
@@ -125,6 +133,17 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"Evaluation output directory is not empty: {output_dir}")
     condition = CONDITIONS[config.condition]
+    if config.system_prompt is not None:
+        system_prompt = config.system_prompt
+    elif config.system_prompt_preset == "sft":
+        system_prompt = SFT_SYSTEM_PROMPT
+    elif config.system_prompt_preset == "comprehensive":
+        system_prompt = render_comprehensive_eval_system_prompt(
+            tools=condition.tools,
+            include_evidence=config.include_evidence,
+        )
+    else:
+        raise ValueError(f"Unknown system prompt preset: {config.system_prompt_preset}")
 
     # vLLM is deliberately imported only inside the Runpod entry point. It is
     # installed by the GPU image rather than as a base project dependency.
@@ -163,7 +182,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
             engine_args=engine_args,
             max_generation_time=config.max_generation_time,
             max_concurrent_entries=config.max_concurrent_entries,
-            system_prompt=config.system_prompt,
+            system_prompt=system_prompt,
             lora_path=adapter,
             lora_name=f"{config.condition}-{adapter.name}" if adapter is not None else "base-model",
         ),
@@ -189,11 +208,7 @@ def main() -> None:
     args = _build_parser().parse_args()
     if args.system_prompt_file is not None and not args.system_prompt_file.is_file():
         raise FileNotFoundError(args.system_prompt_file)
-    system_prompt = (
-        args.system_prompt_file.read_text(encoding="utf-8")
-        if args.system_prompt_file is not None
-        else SFT_SYSTEM_PROMPT
-    )
+    system_prompt = args.system_prompt_file.read_text(encoding="utf-8") if args.system_prompt_file is not None else None
     config = SftEvaluationConfig(
         adapter=args.adapter,
         output_dir=args.output_dir,
@@ -202,6 +217,7 @@ def main() -> None:
         model=args.model,
         include_evidence=args.include_evidence,
         system_prompt=system_prompt,
+        system_prompt_preset=cast(PromptPreset, args.system_prompt_preset),
         max_turns=args.max_turns,
         max_model_len=args.max_model_len,
         max_concurrent_entries=args.max_concurrent_entries,
