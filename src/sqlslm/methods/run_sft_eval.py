@@ -48,7 +48,7 @@ CONDITIONS: dict[Condition, ConditionConfig] = {
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SftEvaluationConfig:
-    adapter: Path
+    adapter: Path | None
     output_dir: Path
     dataset: datasets.BirdDataset
     condition: Condition
@@ -66,8 +66,12 @@ class SftEvaluationConfig:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run agentic BIRD evaluation with a Qwen3.5 SFT LoRA adapter.")
-    parser.add_argument("adapter", type=Path, help="PEFT adapter directory, such as checkpoint-225 or final_adapter.")
+    parser = argparse.ArgumentParser(description="Run agentic BIRD evaluation with a base model or SFT LoRA adapter.")
+    parser.add_argument(
+        "adapter",
+        type=lambda value: None if value.lower() in {"none", "base", "-"} else Path(value),
+        help="PEFT adapter directory, or 'none' to evaluate the base model without LoRA.",
+    )
     parser.add_argument("output_dir", type=Path, help="New directory for config.json and trajectory Parquet chunks.")
     datasets.add_parser_dataset_arguments(parser)
     parser.add_argument("--condition", choices=tuple(CONDITIONS), required=True)
@@ -113,10 +117,10 @@ def _adapter_rank(adapter: Path) -> int:
 
 def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWithDataset:
     """Build a vLLM experiment with the dataset attached, without running it."""
-    adapter = config.adapter.resolve()
+    adapter = config.adapter.resolve() if config.adapter is not None else None
     if config.num_candidates < 1:
         raise ValueError("num_candidates must be positive")
-    rank = _adapter_rank(adapter)
+    rank = _adapter_rank(adapter) if adapter is not None else None
     output_dir = config.output_dir.resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"Evaluation output directory is not empty: {output_dir}")
@@ -140,8 +144,8 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         language_model_only=True,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
-        enable_lora=True,
-        max_lora_rank=rank,
+        enable_lora=adapter is not None,
+        max_lora_rank=rank or 16,
     )
     experiment = FullExperimentConfig(
         output_dir=output_dir,
@@ -161,7 +165,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
             max_concurrent_entries=config.max_concurrent_entries,
             system_prompt=config.system_prompt,
             lora_path=adapter,
-            lora_name=f"{config.condition}-{adapter.name}",
+            lora_name=f"{config.condition}-{adapter.name}" if adapter is not None else "base-model",
         ),
         writer_chunk_size=config.writer_chunk_size,
         dataset_name=config.dataset.name,
