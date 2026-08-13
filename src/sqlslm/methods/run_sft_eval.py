@@ -190,7 +190,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         dataset_name=config.dataset.name,
         num_candidates=config.num_candidates,
     )
-    examples = models.ExampleEntry.load_all(config.dataset.annotations_path)
+    examples = models.InferenceExample.load_all(config.dataset.annotations_path)
     return experiment.with_dataset(examples)
 
 

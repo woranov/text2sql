@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, Self
 
@@ -135,7 +136,36 @@ class ExampleEntry(BaseModel):
 
     @classmethod
     def load_all(cls: type[Self], path: Path) -> list[Self]:
-        return [cls.model_validate_json(line) for line in path.read_text().splitlines()]
+        return [cls.model_validate(entry) for entry in load_json_records(path)]
+
+
+class InferenceExample(BaseModel):
+    """Dataset fields required by the inference loop across BIRD formats."""
+
+    db_id: str
+    question_id: str | int
+    question: str
+    evidence: str | None = None
+
+    @classmethod
+    def load_all(cls: type[Self], path: Path) -> list[Self]:
+        return [cls.model_validate(entry) for entry in load_json_records(path)]
+
+
+def load_json_records(path: Path) -> list[dict[str, Any]]:
+    """Load a JSON array or newline-delimited JSON objects from ``path``."""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        records = json.loads(text)
+        if not isinstance(records, list):
+            raise ValueError(f"Expected a JSON array in {path}.")
+    else:
+        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if not all(isinstance(record, dict) for record in records):
+        raise ValueError(f"Expected JSON objects in {path}.")
+    return records
 
 
 class SupportsInference(Protocol):

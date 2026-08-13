@@ -200,13 +200,14 @@ def load_ground_truths(dataset: datasets.BirdDataset) -> dict[str, eval.GroundTr
             raise ValueError(f"Dataset {dataset.name} has incomplete ground-truth data.")
         return val
 
-    dataset_entries = {ex.question_id: ex for ex in models.ExampleEntry.load_all(dataset.annotations_path)}
+    dataset_entries = {str(ex.question_id): ex for ex in models.InferenceExample.load_all(dataset.annotations_path)}
     try:
         dataset_ground_truths_list = eval.load_ground_truth_results_for_dataset(dataset)
     except FileNotFoundError:
+        refined_entries = models.ExampleEntry.load_all(dataset.annotations_path)
         dataset_ground_truths_list = [
             eval.GroundTruthResult(
-                question_id=ex.question_id,
+                question_id=str(ex.question_id),
                 db_id=ex.db_id,
                 SQL=get_assert(ex.current_sql.sql),
                 evidence=ex.evidence or "",
@@ -215,9 +216,9 @@ def load_ground_truths(dataset: datasets.BirdDataset) -> dict[str, eval.GroundTr
                 output_hash_ex=get_assert(ex.current_sql.result.output_hash_ex),
                 difficulty=get_assert(ex.extra)["llm_structured_output"]["difficulty"],
             )
-            for ex in dataset_entries.values()
+            for ex in refined_entries
         ]
-    ground_truths = {gt["question_id"]: gt for gt in dataset_ground_truths_list}
+    ground_truths = {str(gt["question_id"]): gt for gt in dataset_ground_truths_list}
     if len(ground_truths) != len(dataset_ground_truths_list):
         raise ValueError(f"Dataset {dataset.name} has duplicate ground-truth question IDs.")
     if set(ground_truths) != set(dataset_entries):
