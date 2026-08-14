@@ -1,12 +1,47 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 
 from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 
 IGNORE_INDEX = -100
+
+
+@dataclass(frozen=True, slots=True)
+class SftLossWeights:
+    intermediate_reasoning: float = 1.0
+    tool_call: float = 1.0
+    final_reasoning: float = 1.0
+    sql: float = 1.0
+
+    def validate(self) -> None:
+        for name, value in (
+            ("intermediate_reasoning", self.intermediate_reasoning),
+            ("tool_call", self.tool_call),
+            ("final_reasoning", self.final_reasoning),
+            ("sql", self.sql),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} loss weight must be positive, got {value}.")
+
+    @property
+    def is_uniform(self) -> bool:
+        return all(
+            value == 1.0
+            for value in (
+                self.intermediate_reasoning,
+                self.tool_call,
+                self.final_reasoning,
+                self.sql,
+            )
+        )
+
+
+_SQL_BLOCK = re.compile(r"```sql\s*\n.*?```", flags=re.IGNORECASE | re.DOTALL)
 SFT_SYSTEM_PROMPT = """\
 You are an expert data engineer and SQL specialist. Given a database schema and a natural-language question, produce a correct, executable SQL query that answers the question.
 
@@ -145,25 +180,143 @@ def qwen_assistant_labels(tokenizer: Any, input_ids: Sequence[int]) -> list[int]
     return labels
 
 
+def _find_token_subsequence(
+    token_ids: Sequence[int],
+    needle: Sequence[int],
+    *,
+    start: int,
+    end: int,
+) -> int | None:
+    if not needle:
+        raise ValueError("Cannot search for an empty token sequence.")
+    last_start = end - len(needle)
+    for index in range(start, last_start + 1):
+        if list(token_ids[index : index + len(needle)]) == list(needle):
+            return index
+    return None
+
+
+def _tool_call_token_spans(
+    tokenizer: Any,
+    input_ids: Sequence[int],
+    *,
+    assistant_span: tuple[int, int],
+) -> list[tuple[int, int]]:
+    opening = _encoded_ids(tokenizer, "<tool_call>")
+    closing = _encoded_ids(tokenizer, "</tool_call>")
+    span_start, span_end = assistant_span
+    spans: list[tuple[int, int]] = []
+    cursor = span_start
+    while (start := _find_token_subsequence(input_ids, opening, start=cursor, end=span_end)) is not None:
+        closing_start = _find_token_subsequence(
+            input_ids,
+            closing,
+            start=start + len(opening),
+            end=span_end,
+        )
+        if closing_start is None:
+            raise ValueError("Assistant tool call has no closing </tool_call> token sequence.")
+        end = closing_start + len(closing)
+        spans.append((start, end))
+        cursor = end
+    return spans
+
+
+def _sql_token_spans(
+    tokenizer: Any,
+    input_ids: Sequence[int],
+    *,
+    assistant_span: tuple[int, int],
+    content: str,
+) -> list[tuple[int, int]]:
+    expected_blocks = len(_SQL_BLOCK.findall(content))
+    span_start, span_end = assistant_span
+    opening = _encoded_ids(tokenizer, "```sql")
+    closing = _encoded_ids(tokenizer, "```")
+    spans: list[tuple[int, int]] = []
+    cursor = span_start
+    while (sql_start := _find_token_subsequence(input_ids, opening, start=cursor, end=span_end)) is not None:
+        closing_start = _find_token_subsequence(
+            input_ids,
+            closing,
+            start=sql_start + len(opening),
+            end=span_end,
+        )
+        if closing_start is None:
+            raise ValueError("Could not locate the closing fence for an assistant SQL block.")
+        sql_end = closing_start + len(closing)
+        spans.append((sql_start, sql_end))
+        cursor = sql_end
+    if len(spans) != expected_blocks:
+        raise ValueError(
+            f"Rendered assistant message contains {len(spans)} SQL spans, but source content has "
+            f"{expected_blocks} fenced SQL blocks."
+        )
+    return spans
+
+
 def assistant_loss_weights(
+    tokenizer: Any,
+    input_ids: Sequence[int],
     labels: Sequence[int],
     assistant_spans: Sequence[tuple[int, int]],
     *,
-    terminal_assistant_loss_weight: float,
+    messages: Sequence[Mapping[str, Any]],
+    weights: SftLossWeights,
 ) -> list[float]:
-    """Build per-token weights, upweighting only the terminal assistant turn."""
-    if terminal_assistant_loss_weight <= 0:
-        raise ValueError("terminal_assistant_loss_weight must be positive.")
+    """Assign separate weights to reasoning, tool decisions, and final SQL."""
+    weights.validate()
+    assistant_messages = [message for message in messages if message.get("role") == "assistant"]
+    if len(assistant_messages) != len(assistant_spans):
+        raise ValueError(
+            f"Rendered conversation has {len(assistant_spans)} assistant spans, but source has "
+            f"{len(assistant_messages)} assistant messages."
+        )
 
-    weights = [float(label != IGNORE_INDEX) for label in labels]
-    if terminal_assistant_loss_weight == 1.0:
-        return weights
+    token_weights = [0.0] * len(labels)
+    for message_index, (message, (span_start, span_end)) in enumerate(zip(assistant_messages, assistant_spans)):
+        default_weight = (
+            weights.final_reasoning if message_index == len(assistant_messages) - 1 else weights.intermediate_reasoning
+        )
+        for token_index in range(span_start, span_end):
+            if labels[token_index] != IGNORE_INDEX:
+                token_weights[token_index] = default_weight
 
-    final_start, final_end = assistant_spans[-1]
-    for index in range(final_start, final_end):
-        if labels[index] != IGNORE_INDEX:
-            weights[index] = terminal_assistant_loss_weight
-    return weights
+        tool_call_spans = _tool_call_token_spans(
+            tokenizer,
+            input_ids,
+            assistant_span=(span_start, span_end),
+        )
+        expected_tool_calls = len(cast(Sequence[Any], message.get("tool_calls") or ()))
+        if len(tool_call_spans) != expected_tool_calls:
+            raise ValueError(
+                f"Rendered assistant message contains {len(tool_call_spans)} tool-call spans, but source has "
+                f"{expected_tool_calls} tool calls."
+            )
+        for tool_start, tool_end in tool_call_spans:
+            for token_index in range(tool_start, tool_end):
+                if labels[token_index] != IGNORE_INDEX:
+                    token_weights[token_index] = weights.tool_call
+
+        content = cast(str, message.get("content") or "")
+        for sql_start, sql_end in _sql_token_spans(
+            tokenizer,
+            input_ids,
+            assistant_span=(span_start, span_end),
+            content=content,
+        ):
+            for token_index in range(sql_start, sql_end):
+                if labels[token_index] != IGNORE_INDEX:
+                    token_weights[token_index] = weights.sql
+
+    final_message = assistant_messages[-1]
+    final_content = cast(str, final_message.get("content") or "")
+    final_answer_content = final_content.rsplit("<answer>", maxsplit=1)[-1]
+    final_answer_sql_blocks = len(_SQL_BLOCK.findall(final_answer_content))
+    if final_answer_sql_blocks != 1:
+        raise ValueError(f"Expected exactly one final ```sql block inside <answer>, found {final_answer_sql_blocks}.")
+
+    return token_weights
 
 
 def tokenize_sft_example(
@@ -171,9 +324,20 @@ def tokenize_sft_example(
     *,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
-    terminal_assistant_loss_weight: float = 1.0,
+    loss_weight_config: SftLossWeights | None = None,
+    supervise_only_final: bool = False,
+    terminal_assistant_loss_weight: float | None = None,
 ) -> dict[str, list[int] | list[float]]:
     """Render one trajectory and create explicit assistant-only SFT labels."""
+    if loss_weight_config is not None and terminal_assistant_loss_weight is not None:
+        raise ValueError("Specify loss_weight_config or terminal_assistant_loss_weight, not both.")
+    if terminal_assistant_loss_weight is not None:
+        loss_weight_config = SftLossWeights(
+            final_reasoning=terminal_assistant_loss_weight,
+            sql=terminal_assistant_loss_weight,
+        )
+    loss_weight_config = loss_weight_config or SftLossWeights()
+
     encoded = tokenizer.apply_chat_template(
         messages,
         tools=tools,
@@ -184,13 +348,19 @@ def tokenize_sft_example(
     input_ids = list(cast(Sequence[int], input_ids))
     assistant_spans = qwen_assistant_message_spans(tokenizer, input_ids)
     labels = qwen_assistant_labels(tokenizer, input_ids)
+    if supervise_only_final:
+        for span_start, span_end in assistant_spans[:-1]:
+            labels[span_start:span_end] = [IGNORE_INDEX] * (span_end - span_start)
     loss_weights = assistant_loss_weights(
+        tokenizer,
+        input_ids,
         labels,
         assistant_spans,
-        terminal_assistant_loss_weight=terminal_assistant_loss_weight,
+        messages=messages,
+        weights=loss_weight_config,
     )
 
-    expected_messages = sum(message.get("role") == "assistant" for message in messages)
+    expected_messages = 1 if supervise_only_final else sum(message.get("role") == "assistant" for message in messages)
     message_end_id = _encoded_ids(tokenizer, "<|im_end|>")[0]
     supervised_messages = sum(label == message_end_id for label in labels)
     if supervised_messages != expected_messages:

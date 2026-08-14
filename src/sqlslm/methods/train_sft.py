@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlslm.methods.sft import IGNORE_INDEX, QWEN3_5_LANGUAGE_LORA_TARGETS, assert_no_truncation, tokenize_sft_example
+from sqlslm.methods.sft import (
+    IGNORE_INDEX,
+    QWEN3_5_LANGUAGE_LORA_TARGETS,
+    SftLossWeights,
+    assert_no_truncation,
+    tokenize_sft_example,
+)
 
 DEFAULT_MODEL = "qwen/Qwen3.5-9B"
 DEFAULT_MAX_LENGTH = 25_000
@@ -59,18 +65,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("output_dir", type=Path, help="Directory in which to save checkpoints and the adapter.")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--max-length", type=int, default=DEFAULT_MAX_LENGTH)
-    parser.add_argument("--epochs", type=float, default=2.0)
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--epochs", type=float, default=1.0)
+    parser.add_argument("--learning-rate", type=float, default=3e-5)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
-    parser.add_argument("--save-strategy", choices=("epoch", "steps"), default="epoch")
+    parser.add_argument("--save-strategy", choices=("epoch", "steps"), default="steps")
     parser.add_argument(
         "--save-steps",
         type=int,
-        default=50,
+        default=100,
         help="Optimizer-step interval used when --save-strategy=steps.",
     )
-    parser.add_argument("--save-total-limit", type=int, default=2)
+    parser.add_argument("--save-total-limit", type=int, default=4)
     parser.add_argument(
         "--resume-from-checkpoint",
         type=Path,
@@ -81,14 +87,43 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report-to", choices=("none", "wandb"), default="none")
     parser.add_argument("--run-name", default=None, help="Optional run name used by the configured metrics reporter.")
     parser.add_argument(
-        "--terminal-answer-loss-weight",
+        "--intermediate-reasoning-loss-weight",
+        type=float,
+        default=0.5,
+        help="Relative loss weight for assistant reasoning before the terminal answer.",
+    )
+    parser.add_argument(
+        "--tool-call-loss-weight",
         type=float,
         default=1.0,
+        help="Relative loss weight for native tool-call spans inside intermediate assistant messages.",
+    )
+    parser.add_argument(
+        "--final-reasoning-loss-weight",
+        type=float,
+        default=1.0,
+        help="Relative loss weight for reasoning in the terminal assistant message.",
+    )
+    parser.add_argument(
+        "--sql-loss-weight",
+        type=float,
+        default=6.0,
+        help="Relative loss weight for every fenced SQL block in assistant reasoning and the terminal answer.",
+    )
+    parser.add_argument(
+        "--add-final-answer-only-view",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help=(
-            "Relative SFT loss weight for the final assistant turn in every full trajectory. "
-            "Use a value greater than 1 to emphasize correct termination and final SQL without removing "
-            "tool-use supervision."
+            "Add one copy of every trajectory whose context is unchanged but whose labels supervise only "
+            "the terminal reasoning and SQL."
         ),
+    )
+    parser.add_argument(
+        "--terminal-answer-loss-weight",
+        type=float,
+        default=None,
+        help="Deprecated compatibility option: override both final reasoning and final SQL weights.",
     )
     return parser
 
@@ -100,7 +135,7 @@ def main() -> None:
         from transformers import AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
         from trl import SFTConfig, SFTTrainer  # pyright: ignore[reportMissingImports]
 
-        from datasets import load_dataset  # pyright: ignore[reportAttributeAccessIssue]
+        from datasets import concatenate_datasets, load_dataset  # pyright: ignore[reportAttributeAccessIssue]
     except ImportError as exc:
         raise RuntimeError("Run this entry point in the Runpod image with the pinned SFT dependencies.") from exc
 
@@ -111,8 +146,16 @@ def main() -> None:
         raise ValueError("--save-steps must be positive.")
     if args.save_total_limit <= 0:
         raise ValueError("--save-total-limit must be positive.")
-    if args.terminal_answer_loss_weight <= 0:
-        raise ValueError("--terminal-answer-loss-weight must be positive.")
+    if args.terminal_answer_loss_weight is not None:
+        args.final_reasoning_loss_weight = args.terminal_answer_loss_weight
+        args.sql_loss_weight = args.terminal_answer_loss_weight
+    loss_weight_config = SftLossWeights(
+        intermediate_reasoning=args.intermediate_reasoning_loss_weight,
+        tool_call=args.tool_call_loss_weight,
+        final_reasoning=args.final_reasoning_loss_weight,
+        sql=args.sql_loss_weight,
+    )
+    loss_weight_config.validate()
     if args.resume_from_checkpoint is not None and not args.resume_from_checkpoint.is_dir():
         raise FileNotFoundError(args.resume_from_checkpoint)
     if args.report_to == "wandb":
@@ -126,14 +169,15 @@ def main() -> None:
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    dataset = load_dataset("json", data_files=str(args.dataset), split="train")
+    source_dataset = load_dataset("json", data_files=str(args.dataset), split="train")
 
-    def prepare_row(row: dict[str, Any]) -> dict[str, list[int] | list[float]]:
+    def prepare_row(row: dict[str, Any], *, supervise_only_final: bool) -> dict[str, list[int] | list[float]]:
         tokenized = tokenize_sft_example(
             tokenizer,
             messages=row["messages"],
             tools=row["tools"],
-            terminal_assistant_loss_weight=args.terminal_answer_loss_weight,
+            loss_weight_config=loss_weight_config,
+            supervise_only_final=supervise_only_final,
         )
         assert_no_truncation(
             token_count=len(tokenized["input_ids"]),
@@ -142,11 +186,18 @@ def main() -> None:
         )
         return tokenized
 
-    dataset = dataset.map(
-        prepare_row,
-        remove_columns=dataset.column_names,
+    dataset = source_dataset.map(
+        lambda row: prepare_row(row, supervise_only_final=False),
+        remove_columns=source_dataset.column_names,
         desc="Rendering trajectories and building assistant-only labels",
     )
+    if args.add_final_answer_only_view:
+        final_answer_dataset = source_dataset.map(
+            lambda row: prepare_row(row, supervise_only_final=True),
+            remove_columns=source_dataset.column_names,
+            desc="Building final-answer-only training views",
+        )
+        dataset = concatenate_datasets((dataset, final_answer_dataset)).shuffle(seed=args.seed)
 
     quantization_config = BitsAndBytesConfig(
         load_in_4bit=True,
@@ -198,7 +249,7 @@ def main() -> None:
         dataset_kwargs={"skip_prepare_dataset": True},
     )
 
-    class TerminalWeightedSFTTrainer(SFTTrainer):
+    class TokenWeightedSFTTrainer(SFTTrainer):
         """Apply per-token loss weights while retaining the full agent trajectory context."""
 
         def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -222,7 +273,7 @@ def main() -> None:
             loss = (token_loss * shift_weights).sum() / (shift_weights * valid_tokens).sum().clamp_min(1)
             return (loss, outputs) if return_outputs else loss
 
-    trainer_class = TerminalWeightedSFTTrainer if args.terminal_answer_loss_weight != 1.0 else SFTTrainer
+    trainer_class = TokenWeightedSFTTrainer if not loss_weight_config.is_uniform else SFTTrainer
     trainer = trainer_class(
         model=model,
         args=training_args,
@@ -231,7 +282,7 @@ def main() -> None:
         peft_config=lora_config,
         data_collator=AssistantOnlyCollator(
             tokenizer,
-            include_loss_weights=args.terminal_answer_loss_weight != 1.0,
+            include_loss_weights=not loss_weight_config.is_uniform,
         ),
     )
     trainer.train(
