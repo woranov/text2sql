@@ -218,6 +218,18 @@ def load_ground_truths(dataset: datasets.BirdDataset) -> dict[str, eval.GroundTr
             )
             for ex in refined_entries
         ]
+    if dataset_ground_truths_list and "difficulty" not in dataset_ground_truths_list[0]:
+        difficulty_by_id = {
+            str(entry["question_id"]): entry["difficulty"]
+            for entry in models.load_json_records(datasets.BIRD_DEV_NEW.annotations_path)
+        }
+        dataset_ground_truths_list = [
+            cast(
+                eval.GroundTruthResult,
+                {**entry, "difficulty": difficulty_by_id[str(entry["question_id"])]},
+            )
+            for entry in dataset_ground_truths_list
+        ]
     ground_truths = {str(gt["question_id"]): gt for gt in dataset_ground_truths_list}
     if len(ground_truths) != len(dataset_ground_truths_list):
         raise ValueError(f"Dataset {dataset.name} has duplicate ground-truth question IDs.")

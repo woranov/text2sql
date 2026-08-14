@@ -63,20 +63,22 @@ class ExMetrics(TypedDict):
 def process_ground_truth_entry(entry: GroundTruthEntry, databases_path: Path) -> GroundTruthResult:
     db_path = databases_path / entry["db_id"] / f"{entry['db_id']}.sqlite"
 
-    with connect_readonly(db_path) as conn:
+    conn = connect_readonly(db_path)
+    try:
         cursor = conn.cursor()
         cursor.execute(entry["SQL"])
         result = cursor.fetchall()
         output_hash = query_output_hash(result)
         output_hash_ex = query_output_hash(result, ignore_duplicates=True)
         return {**entry, "output_hash": output_hash, "output_hash_ex": output_hash_ex}
+    finally:
+        conn.close()
 
 
 def _process_ground_truth_it(
     dataset: BirdDataset,
     *,
     max_workers: int = 8,
-    buffer_size: int = 250,
 ) -> Iterator[GroundTruthResult]:
     data: list[GroundTruthEntry] = json.loads(dataset.annotations_path.read_text(encoding="utf-8"))
 
@@ -90,7 +92,6 @@ def _process_ground_truth_it(
                 databases_path=dataset.databases.databases_path,
             ),
             data,
-            buffersize=buffer_size,
         ):
             pbar.update(1)
             yield result
