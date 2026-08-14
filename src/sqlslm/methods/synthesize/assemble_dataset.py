@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import re
@@ -26,6 +27,11 @@ DEFAULT_TOKENIZER = "qwen/Qwen3.5-9B"
 # Backwards-compatible name for callers that imported the assembly constant.
 SYSTEM_PROMPT = SFT_SYSTEM_PROMPT
 RE_SQL_BLOCK = re.compile(r"```sql\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+RE_SQL_FENCE = re.compile(r"```sql\b", re.IGNORECASE)
+RE_OBJECTIVE_TRANSITION = re.compile(
+    r"\n\s*\n(?=(?:Objective\s+\d+/\d+:|(?:New\s+)?Objective:|For the current objective\b))",
+    re.IGNORECASE,
+)
 RE_REASONING_BLOCK = re.compile(r"(<reasoning\b[^>]*>)(.*?)(</reasoning>)", re.DOTALL | re.IGNORECASE)
 SYNTHESIS_ONLY_TOOL_NAMES = frozenset({"note", "note_columns", "submit", "submit_sql"})
 SYNTHESIS_ONLY_TOOL_NAME_RE = re.compile(r"\b(?:note_columns|submit_sql)\b", re.IGNORECASE)
@@ -35,6 +41,7 @@ NATIVE_TOOL_PROTOCOL_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 PARAGRAPH_SEPARATOR_RE = re.compile(r"(\n[ \t]*\n+)")
+REASONING_PARAGRAPH_BREAK_RE = re.compile(r"\n\s*\n+")
 
 
 def _percentile(values: list[int], percentile: float) -> int:
@@ -61,6 +68,173 @@ def _normalize_reasoning_whitespace(messages: list[dict[str, Any]]) -> None:
         if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
             continue
         message["content"] = RE_REASONING_BLOCK.sub(normalize_block, content)
+
+
+def _close_unterminated_sql_fences(messages: list[dict[str, Any]], *, question_id: str) -> int:
+    """Repair a SQL summary whose closing fence was lost at a stage transition."""
+    repaired = 0
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
+            continue
+        opening_count = len(RE_SQL_FENCE.findall(content))
+        complete_count = len(RE_SQL_BLOCK.findall(content))
+        if opening_count == complete_count:
+            continue
+        if opening_count != 1 or complete_count != 0:
+            raise ValueError(
+                f"Cannot safely repair malformed assistant SQL fences for {question_id}: "
+                f"{opening_count} opening, {complete_count} complete."
+            )
+        opening = RE_SQL_FENCE.search(content)
+        assert opening is not None
+        transition = RE_OBJECTIVE_TRANSITION.search(content, opening.end())
+        if transition is None:
+            raise ValueError(f"Unterminated assistant SQL fence has no objective transition for {question_id}.")
+        content = content[: transition.start()] + "\n```" + content[transition.start() :]
+        if len(RE_SQL_BLOCK.findall(content)) != 1:
+            raise ValueError(f"Failed to repair assistant SQL fence for {question_id}.")
+        message["content"] = content
+        repaired += 1
+    return repaired
+
+
+def _tool_call_parts(tool_call: dict[str, Any]) -> tuple[str | None, dict[str, Any], str | None]:
+    function = tool_call.get("function", tool_call)
+    if not isinstance(function, dict):
+        return None, {}, None
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments)
+    if not isinstance(arguments, dict):
+        arguments = {}
+    return function.get("name"), arguments, tool_call.get("id")
+
+
+def _tool_pair_signature(assistant: dict[str, Any], observation: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Identify a repeated execution independently of its surrounding reasoning."""
+    tool_calls = assistant.get("tool_calls") or []
+    if len(tool_calls) != 1 or observation.get("role") != "tool":
+        return None
+    name, arguments, call_id = _tool_call_parts(tool_calls[0])
+    if not isinstance(name, str) or observation.get("tool_call_id") != call_id:
+        return None
+
+    normalized_arguments = copy.deepcopy(arguments)
+    if name == "run_sql" and isinstance(sql := normalized_arguments.get("sql"), str):
+        normalized_arguments["sql"] = _normalized_sql(sql)
+    content = observation.get("content")
+    if not isinstance(content, str):
+        return None
+    return name, json.dumps(normalized_arguments, sort_keys=True, ensure_ascii=False), content.strip()
+
+
+def _reasoning_body(content: str) -> str | None:
+    match = RE_REASONING_BLOCK.search(content)
+    return match.group(2).strip() if match else None
+
+
+def _merge_assistant_reasoning(earlier: dict[str, Any], later: dict[str, Any]) -> bool:
+    """Move reasoning around a removed redundant tool call into its continuation."""
+    earlier_content = earlier.get("content")
+    later_content = later.get("content")
+    if not isinstance(earlier_content, str) or not isinstance(later_content, str):
+        return False
+    earlier_body = _reasoning_body(earlier_content)
+    later_match = RE_REASONING_BLOCK.search(later_content)
+    if not earlier_body or later_match is None:
+        return False
+
+    later_body = later_match.group(2).strip()
+    merged_body = f"{earlier_body}\n\n{later_body}" if later_body else earlier_body
+    later["content"] = (
+        later_content[: later_match.start()]
+        + f"{later_match.group(1)}\n{merged_body}\n{later_match.group(3)}"
+        + later_content[later_match.end() :]
+    )
+    return True
+
+
+def _remove_redundant_tool_pairs(messages: list[dict[str, Any]]) -> int:
+    """Remove repeated identical tool executions while retaining all reasoning."""
+    seen: set[tuple[str, str, str]] = set()
+    removed = 0
+    index = 0
+    while index + 1 < len(messages):
+        assistant = messages[index]
+        observation = messages[index + 1]
+        if assistant.get("role") != "assistant":
+            index += 1
+            continue
+        signature = _tool_pair_signature(assistant, observation)
+        if signature is None:
+            index += 1
+            continue
+        if signature not in seen:
+            seen.add(signature)
+            index += 2
+            continue
+        if index + 2 >= len(messages) or messages[index + 2].get("role") != "assistant":
+            index += 2
+            continue
+        if not _merge_assistant_reasoning(assistant, messages[index + 2]):
+            index += 2
+            continue
+
+        del messages[index : index + 2]
+        removed += 1
+    return removed
+
+
+def _normalize_reasoning_paragraph(paragraph: str) -> str:
+    return " ".join(paragraph.casefold().split())
+
+
+def _remove_repeated_reasoning_paragraphs(messages: list[dict[str, Any]], *, minimum_chars: int = 80) -> int:
+    """Remove only exact repeated prose, preserving terminal recap and tool rationale."""
+    assistant_indices = [index for index, message in enumerate(messages) if message.get("role") == "assistant"]
+    if not assistant_indices:
+        return 0
+    terminal_index = assistant_indices[-1]
+    seen_intermediate: set[str] = set()
+    removed = 0
+
+    for index in assistant_indices:
+        message = messages[index]
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+
+        def clean_block(match: re.Match[str]) -> str:
+            nonlocal removed
+            if "```" in match.group(2):
+                return match.group(0)
+            removed_in_block = 0
+            paragraphs = REASONING_PARAGRAPH_BREAK_RE.split(match.group(2).strip())
+            local_seen: set[str] = set()
+            kept: list[str] = []
+            for paragraph in paragraphs:
+                normalized = _normalize_reasoning_paragraph(paragraph)
+                eligible = len(normalized) >= minimum_chars
+                repeated_locally = eligible and normalized in local_seen
+                repeated_earlier = eligible and index != terminal_index and normalized in seen_intermediate
+                if repeated_locally or repeated_earlier:
+                    removed_in_block += 1
+                    continue
+                kept.append(paragraph.strip())
+                if eligible:
+                    local_seen.add(normalized)
+                    if index != terminal_index:
+                        seen_intermediate.add(normalized)
+
+            body = "\n\n".join(part for part in kept if part)
+            if not body and message.get("tool_calls"):
+                return match.group(0)
+            removed += removed_in_block
+            return f"{match.group(1)}\n{body}\n{match.group(3)}"
+
+        message["content"] = RE_REASONING_BLOCK.sub(clean_block, content)
+
+    return removed
 
 
 def _remove_synthesis_only_tool_language(messages: list[dict[str, Any]]) -> None:
@@ -261,10 +435,15 @@ def _assemble_rows(
     tokenizer_name: str,
     examples_by_question_id: Mapping[str, models.ExampleEntry],
     db_infos: models.DatabaseInfos,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], dict[str, int]]:
     rows: list[dict[str, Any]] = []
     missing_trace_ids: list[str] = []
     tool_schemas_by_config: dict[tuple[bool, bool], list[dict[str, Any]]] = {}
+    cleanup_counts = {
+        "redundant_tool_pairs_removed": 0,
+        "repeated_reasoning_paragraphs_removed": 0,
+        "unterminated_sql_fences_repaired": 0,
+    }
 
     for question_id in sorted(accepted_question_ids, key=lambda qid: int(qid.rpartition("/")[-1])):
         path = trace_path(question_id, synthesis_dir)
@@ -291,9 +470,16 @@ def _assemble_rows(
         _remove_synthesis_only_tool_language(messages)
         _remove_native_tool_protocol_tags(messages)
         assert results.step_results[-1].sql_trace is not None
+        cleanup_counts["unterminated_sql_fences_repaired"] += _close_unterminated_sql_fences(
+            messages,
+            question_id=question_id,
+        )
         _remove_redundant_final_sql_block(messages, final_sql=results.step_results[-1].sql_trace.final_sql)
         _prepend_system_prompt(messages)
         _normalize_tool_call_arguments(messages)
+        cleanup_counts["redundant_tool_pairs_removed"] += _remove_redundant_tool_pairs(messages)
+        cleanup_counts["repeated_reasoning_paragraphs_removed"] += _remove_repeated_reasoning_paragraphs(messages)
+        _normalize_reasoning_whitespace(messages)
         _validate_no_synthesis_protocol(messages, question_id=question_id)
 
         feature_flags = _feature_flags(results, synthesis_dir)
@@ -316,7 +502,7 @@ def _assemble_rows(
             }
         )
 
-    return rows, missing_trace_ids
+    return rows, missing_trace_ids, cleanup_counts
 
 
 def assemble_fine_tuning_dataset(
@@ -337,7 +523,7 @@ def assemble_fine_tuning_dataset(
     examples_by_question_id = _load_examples_by_question_id()
     db_infos = db_metadata.load_or_create_db_metadata(datasets.BIRD_DB_TRAIN)
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
-    rows, missing_trace_ids = _assemble_rows(
+    rows, missing_trace_ids, cleanup_counts = _assemble_rows(
         accepted_question_ids=accepted_question_ids,
         synthesis_dir=synthesis_dir,
         tokenizer=tokenizer,
@@ -360,6 +546,7 @@ def assemble_fine_tuning_dataset(
         "accepted_outcomes": len(accepted_question_ids),
         "exported_trajectories": len(rows),
         "missing_trace_ids": missing_trace_ids,
+        **cleanup_counts,
         "tokenizer": tokenizer_name,
         "tools": tool_names,
         "total_tokens": sum(token_counts),
