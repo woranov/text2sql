@@ -260,20 +260,29 @@ def main() -> None:
 
             loss_weights = inputs.pop("loss_weights")
             labels = inputs.pop("labels")
-            outputs = model(**inputs)
+            shift_labels = labels[..., 1:]
+            shift_weights = loss_weights[..., 1:]
+
+            # A full long-context logits tensor is prohibitively large for
+            # Qwen3.5's 248k-token vocabulary. Only positions that predict at
+            # least one supervised token in the batch are needed. The model
+            # applies its LM head to this sequence-index tensor directly.
+            logit_positions = shift_labels.ne(IGNORE_INDEX).any(dim=0).nonzero(as_tuple=False).flatten()
+            if logit_positions.numel() == 0:
+                raise ValueError("Training batch contains no supervised assistant tokens.")
+            outputs = model(**inputs, logits_to_keep=logit_positions)
             logits = outputs.logits
 
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-            shift_weights = loss_weights[..., 1:].contiguous().to(dtype=shift_logits.dtype)
+            selected_labels = shift_labels.index_select(1, logit_positions)
+            selected_weights = shift_weights.index_select(1, logit_positions).to(dtype=logits.dtype)
             token_loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
+                logits.reshape(-1, logits.size(-1)),
+                selected_labels.reshape(-1),
                 reduction="none",
                 ignore_index=IGNORE_INDEX,
-            ).view_as(shift_labels)
-            valid_tokens = shift_labels.ne(IGNORE_INDEX).to(dtype=shift_logits.dtype)
-            loss = (token_loss * shift_weights).sum() / (shift_weights * valid_tokens).sum().clamp_min(1)
+            ).view_as(selected_labels)
+            valid_tokens = selected_labels.ne(IGNORE_INDEX).to(dtype=logits.dtype)
+            loss = (token_loss * selected_weights).sum() / (selected_weights * valid_tokens).sum().clamp_min(1)
             return (loss, outputs) if return_outputs else loss
 
     trainer_class = TokenWeightedSFTTrainer if not loss_weight_config.is_uniform else SFTTrainer
