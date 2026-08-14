@@ -245,7 +245,10 @@ def main() -> None:
         data_seed=args.seed,
         report_to=args.report_to,
         run_name=args.run_name,
-        remove_unused_columns=True,
+        # ``loss_weights`` is consumed by TokenWeightedSFTTrainer.compute_loss,
+        # not by the model's forward signature. Keep it available to the
+        # custom collator instead of letting Trainer discard it first.
+        remove_unused_columns=False,
         dataset_kwargs={"skip_prepare_dataset": True},
     )
 
