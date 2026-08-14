@@ -149,8 +149,11 @@ class DbEnvironment:
 
 
 class SemanticSearchEnvironment:
-    def __init__(self, max_workers: int = 32):
-        from sqlslm.retrieval import client, retrieve_schema_elements
+    def __init__(self, *database_infos: DatabaseInfos, max_workers: int = 32):
+        from sqlslm.retrieval import client, ingest_all, retrieve_schema_elements
+
+        for db_infos in database_infos:
+            ingest_all(db_infos)
 
         self.client = client
         self.retriev_fn = retrieve_schema_elements

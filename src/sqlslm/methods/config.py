@@ -98,7 +98,7 @@ class Config:
             raise ValueError("At least one database must be enabled for the database environment.")
 
         db_env = DbEnvironment(*dbs)
-        search_env = SemanticSearchEnvironment() if args.enable_search_env else None
+        search_env = SemanticSearchEnvironment(*dbs) if args.enable_search_env else None
 
         tool_names = args.tools
         tools: list[BaseTool | type[AgentTool]] = []

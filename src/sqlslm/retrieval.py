@@ -8,8 +8,6 @@ import onnxruntime
 from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
 
-from sqlslm.bird import db_metadata
-from sqlslm.bird.datasets import BIRD_DB_TRAIN
 from sqlslm.config import config
 from sqlslm.models import DatabaseInfos
 
@@ -102,7 +100,7 @@ def ingest_all(db_infos: DatabaseInfos):
 
     existing_ids = get_all_collection_ids(client, COLLECTION_NAME)
 
-    logger.info("Ingesting documents...")
+    logger.info("Ingesting schema documents for %s...", db_infos.name)
     for db_info in db_infos.databases.values():
         db_id = db_info.db_id
 
@@ -152,7 +150,7 @@ def ingest_all(db_infos: DatabaseInfos):
         batch_size=BATCH_SIZE,
         parallel=PARALLEL,
     )
-    logger.info("Ingestion complete (new: %d, skipped: %d)", new, skipped)
+    logger.info("Schema ingestion complete for %s (new: %d, skipped: %d)", db_infos.name, new, skipped)
 
 
 def retrieve_schema_elements(
@@ -203,6 +201,3 @@ def retrieve_schema_elements(
     )
 
     return results.points
-
-
-ingest_all(db_metadata.load_or_create_db_metadata(BIRD_DB_TRAIN))
