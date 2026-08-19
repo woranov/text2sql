@@ -879,6 +879,13 @@ async def run_linking_step_async(
 
     existing = load_results_fn(ex.question_id, env.synthesis_dir)
 
+    include_evidence = (existing and existing.includes_evidence) or should_include_synthesis_evidence(
+        ex.question_id,
+        has_sql_tool=enable_run_sql,
+        has_schema_tools=enable_schema_tools,
+        default_heuristic=False,
+    )
+
     if existing is not None and step != 0:
         results = existing
         # Inherit tool settings from the existing trace for consistency
@@ -899,6 +906,8 @@ async def run_linking_step_async(
         resolved_step = step or 0
         logger.info("Starting new trace for %s", ex.question_id)
 
+    results.includes_evidence = include_evidence
+
     toolkit = _build_toolkit(
         env=env,
         enable_schema_tools=enable_schema_tools,
@@ -906,12 +915,7 @@ async def run_linking_step_async(
     )
     config = Config(
         schema_detail="basic" if enable_schema_tools else "detailed",
-        include_evidence=should_include_synthesis_evidence(
-            ex.question_id,
-            has_sql_tool=enable_run_sql,
-            has_schema_tools=enable_schema_tools,
-            default_heuristic=False,
-        ),
+        include_evidence=include_evidence,
         tools=toolkit,
         db_env=env.db_env,
         search_env=env.search_env,

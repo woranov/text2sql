@@ -51,7 +51,6 @@ from .semantic_contracts import (
     patch_plans,
     question_custom_rules,
     semantic_rule_sets_for_question,
-    should_include_synthesis_evidence,
     synthesis_evidence_for_question,
 )
 from .shared import (
@@ -833,6 +832,8 @@ async def run_sql_gen_step_async(
     enable_run_sql = results.enable_run_sql
     enable_schema_tools = results.enable_schema_tools
 
+    include_evidence = results.includes_evidence
+
     # Resolve which step to generate SQL for
     current_step_result = results.step_results[-1]
     resolved_step = current_step_result.step_idx if step is None else step
@@ -855,12 +856,7 @@ async def run_sql_gen_step_async(
     )
     config = Config(
         schema_detail="basic" if enable_schema_tools else "detailed",
-        include_evidence=should_include_synthesis_evidence(
-            ex.question_id,
-            has_sql_tool=enable_run_sql,
-            has_schema_tools=enable_schema_tools,
-            default_heuristic=False,
-        ),
+        include_evidence=include_evidence,
         tools=toolkit,
         db_env=env.db_env,
         search_env=env.search_env,

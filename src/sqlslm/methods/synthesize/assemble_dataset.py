@@ -399,6 +399,19 @@ def _feature_flags(results: StepResults, synthesis_dir: Path) -> tuple[bool, boo
     return enable_schema_tools, enable_run_sql
 
 
+_USER_PROMPT_TEMPLATE = """\
+Database Engine: SQLite
+
+Database Schema:
+{schema_info}
+
+Question:
+{question}
+{evidence}
+Think step by step.
+"""
+
+
 def _canonical_user_prompt(
     *,
     results: StepResults,
@@ -411,10 +424,16 @@ def _canonical_user_prompt(
     db_info = db_infos.databases[example.db_id]
     render_schema = get_basic_schema_info if enable_schema_tools else get_detailed_schema_info
 
-    return (
-        f"Database Engine: SQLite\n\nDatabase Schema:\n{render_schema(db_info)}"
-        f"\n\nQuestion:\n{results.query_plan.question.strip()}\n\nThink step by step."
-    )
+    schema_info = render_schema(db_info)
+    evidence = ""
+    if results.includes_evidence and example.evidence:
+        evidence = f"\nEvidence:\n{example.evidence.strip()}\n"
+
+    return _USER_PROMPT_TEMPLATE.format(
+        schema_info=schema_info,
+        question=example.question.strip(),
+        evidence=evidence,
+    ).strip()
 
 
 def _set_canonical_user_prompt(
