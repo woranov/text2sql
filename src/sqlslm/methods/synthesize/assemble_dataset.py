@@ -32,7 +32,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TOKENIZER = "qwen/Qwen3.5-9B"
 # Backwards-compatible name for callers that imported the assembly constant.
-SYSTEM_PROMPT = SFT_SYSTEM_PROMPT
 RE_SQL_BLOCK = re.compile(r"```sql\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 RE_SQL_FENCE = re.compile(r"```sql\b", re.IGNORECASE)
 RE_OBJECTIVE_TRANSITION = re.compile(
@@ -503,7 +502,7 @@ def _load_accepted_question_ids(manifest_path: Path) -> set[str]:
 
 
 def _prepend_system_prompt(messages: list[dict[str, Any]]) -> None:
-    messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+    messages.insert(0, {"role": "system", "content": SFT_SYSTEM_PROMPT})
 
 
 def _normalize_tool_call_arguments(messages: list[dict[str, Any]]) -> None:

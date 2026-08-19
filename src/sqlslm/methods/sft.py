@@ -16,6 +16,7 @@ class SftLossWeights:
     intermediate_reasoning: float = 1.0
     tool_call: float = 1.0
     final_reasoning: float = 1.0
+    format: float = 1.0
     sql: float = 1.0
 
     def validate(self) -> None:
@@ -23,6 +24,7 @@ class SftLossWeights:
             ("intermediate_reasoning", self.intermediate_reasoning),
             ("tool_call", self.tool_call),
             ("final_reasoning", self.final_reasoning),
+            ("format", self.format),
             ("sql", self.sql),
         ):
             if value <= 0:
@@ -36,6 +38,7 @@ class SftLossWeights:
                 self.intermediate_reasoning,
                 self.tool_call,
                 self.final_reasoning,
+                self.format,
                 self.sql,
             )
         )
@@ -55,7 +58,9 @@ Your final SQL must:
 
 Your final answer must use exactly this format:
 
+<reasoning>
 [Your reasoning]
+</reasoning>
 <answer>
 ```sql
 -- final SQL query
@@ -66,14 +71,14 @@ Your final answer must use exactly this format:
 # ruff: disable[E501]
 COMPREHENSIVE_EVAL_SYSTEM_TEMPLATE = SandboxedEnvironment(undefined=StrictUndefined).from_string(
     """\
-You are an expert data engineer and SQL specialist. Given a database schema, a natural-language question{% if include_evidence %}, and evidence{% endif %}, produce a correct, executable SQL query that answers the question.
+You are an expert data engineer and SQL specialist. Given a database schema and a natural-language question, produce a correct, executable SQL query that answers the question.
 
-Reason carefully about the requested output, schema, joins, filters, aggregation, and SQL semantics.{% if include_evidence %} Evidence is authoritative and overrides general domain assumptions.{% endif %}{% if tools %} Use the native tool interface when tools are helpful; never write tool-call markup as text. Do not repeat a tool call unless new information makes it necessary.{% endif %}
+Reason carefully about the requested output, schema, joins, filters, aggregation, and SQL semantics.{% if tools %} Use the native tool interface when tools are helpful; never write tool-call markup as text. Do not repeat a tool call unless new information makes it necessary.{% endif %}
 
 Before finalizing:
 
 1. Determine what one output row represents and return exactly the requested columns without diagnostic or ranking columns.
-2. Map every requested concept{% if include_evidence %} and evidence clause{% endif %} to existing schema elements. Include every primary key, foreign key, and intermediate table required by the join path.
+2. Map every requested concept to existing schema elements. Include every primary key, foreign key, and intermediate table required by the join path.
 3. Establish the grain of each table and aggregation. Prevent one-to-many joins from inflating counts, sums, or averages; use pre-aggregation or DISTINCT only when semantically required.
 4. For counts, decide deliberately between COUNT(*), COUNT(column), and COUNT(DISTINCT entity_id).
 5. For percentages and ratios, avoid integer division and decide whether the question requires a weighted or unweighted calculation.
@@ -81,7 +86,7 @@ Before finalizing:
 7. Treat NULLs deliberately, especially in negative filters, NOT IN subqueries, counts, and ordering. Exclude empty strings when they do not represent valid values.
 8. Verify categorical encodings and date formats from schema samples{% if tools %} or tools{% endif %} instead of assuming them.
 9. For conditions represented by separate rows, distinguish intersection (all/both) from union (any/either) using a stable entity identifier.
-10. Never hardcode a value discovered during exploration. Express discovered maxima, minima, counts, or intermediate results using SQL subqueries or CTEs. Values explicitly supplied by the question{% if include_evidence %} or evidence{% endif %} may be literals.
+10. Never hardcode a value discovered during exploration. Express discovered maxima, minima, counts, or intermediate results using SQL subqueries or CTEs. Values explicitly supplied by the question may be literals.
 {% if tools %}
 Use tools purposefully:
 {% if "search" in tools %}
@@ -108,9 +113,9 @@ Your final answer must use exactly this format, with the complete SQL inside the
 # ruff: enable[E501]
 
 
-def render_comprehensive_eval_system_prompt(*, tools: Sequence[str], include_evidence: bool) -> str:
+def render_comprehensive_eval_system_prompt(*, tools: Sequence[str]) -> str:
     """Render the comprehensive evaluation prompt for the available agent capabilities."""
-    return COMPREHENSIVE_EVAL_SYSTEM_TEMPLATE.render(tools=tuple(tools), include_evidence=include_evidence)
+    return COMPREHENSIVE_EVAL_SYSTEM_TEMPLATE.render(tools=tuple(tools))
 
 
 # Every linear projection in Qwen3.5's language model, including the gated-delta
@@ -222,6 +227,41 @@ def _tool_call_token_spans(
     return spans
 
 
+FORMAT_MARKERS = (
+    "<reasoning>",
+    "</reasoning>",
+    "<answer>",
+    "</answer>",
+)
+
+
+def _format_token_spans(
+    tokenizer: Any,
+    input_ids: Sequence[int],
+    *,
+    assistant_span: tuple[int, int],
+) -> list[tuple[int, int]]:
+    span_start, span_end = assistant_span
+    spans: list[tuple[int, int]] = []
+
+    for marker in FORMAT_MARKERS:
+        marker_ids = _encoded_ids(tokenizer, marker)
+        cursor = span_start
+        while (
+            start := _find_token_subsequence(
+                input_ids,
+                marker_ids,
+                start=cursor,
+                end=span_end,
+            )
+        ) is not None:
+            end = start + len(marker_ids)
+            spans.append((start, end))
+            cursor = end
+
+    return spans
+
+
 def _sql_token_spans(
     tokenizer: Any,
     input_ids: Sequence[int],
@@ -309,6 +349,20 @@ def assistant_loss_weights(
                 if labels[token_index] != IGNORE_INDEX:
                     token_weights[token_index] = weights.sql
 
+        for format_start, format_end in _format_token_spans(
+            tokenizer,
+            input_ids,
+            assistant_span=(span_start, span_end),
+        ):
+            for token_index in range(format_start, format_end):
+                if labels[token_index] != IGNORE_INDEX:
+                    token_weights[token_index] = weights.format
+
+        if message_index == len(assistant_messages) - 1:
+            terminal_token_index = span_end - 1
+            if labels[terminal_token_index] != IGNORE_INDEX:
+                token_weights[terminal_token_index] = weights.format
+
     final_message = assistant_messages[-1]
     final_content = cast(str, final_message.get("content") or "")
     final_answer_content = final_content.rsplit("<answer>", maxsplit=1)[-1]
@@ -329,6 +383,8 @@ def tokenize_sft_example(
     terminal_assistant_loss_weight: float | None = None,
 ) -> dict[str, list[int] | list[float]]:
     """Render one trajectory and create explicit assistant-only SFT labels."""
+    if example_loss_weight <= 0:
+        raise ValueError(f"example_loss_weight must be positive, got {example_loss_weight}.")
     if loss_weight_config is not None and terminal_assistant_loss_weight is not None:
         raise ValueError("Specify loss_weight_config or terminal_assistant_loss_weight, not both.")
     if terminal_assistant_loss_weight is not None:

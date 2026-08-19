@@ -9,8 +9,10 @@ from typing import Any
 from sqlslm.methods.sft import (
     IGNORE_INDEX,
     QWEN3_5_LANGUAGE_LORA_TARGETS,
+    SFT_SYSTEM_PROMPT,
     SftLossWeights,
     assert_no_truncation,
+    render_comprehensive_eval_system_prompt,
     tokenize_sft_example,
 )
 
@@ -101,8 +103,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--final-reasoning-loss-weight",
         type=float,
-        default=1.0,
+        default=2.0,
         help="Relative loss weight for reasoning in the terminal assistant message.",
+    )
+    parser.add_argument(
+        "--format-loss-weight",
+        type=float,
+        default=6.0,
+        help="Relative loss weight for reasoning/answer protocol markers and the terminal end-of-message token.",
     )
     parser.add_argument(
         "--sql-loss-weight",
@@ -117,6 +125,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Add one copy of every trajectory whose context is unchanged but whose labels supervise only "
             "the terminal reasoning and SQL."
+        ),
+    )
+    parser.add_argument(
+        "--final-answer-view-system-prompt-preset",
+        choices=("original", "sft", "comprehensive"),
+        default="original",
+        help=(
+            "System prompt used by the final-answer-only view. 'original' preserves the trajectory prompt; "
+            "'sft' replaces it with SFT_SYSTEM_PROMPT; 'comprehensive' uses the evaluation-style comprehensive prompt."
         ),
     )
     parser.add_argument(
@@ -153,6 +170,7 @@ def main() -> None:
         intermediate_reasoning=args.intermediate_reasoning_loss_weight,
         tool_call=args.tool_call_loss_weight,
         final_reasoning=args.final_reasoning_loss_weight,
+        format=args.format_loss_weight,
         sql=args.sql_loss_weight,
     )
     loss_weight_config.validate()
@@ -171,10 +189,27 @@ def main() -> None:
 
     source_dataset = load_dataset("json", data_files=str(args.dataset), split="train")
 
-    def prepare_row(row: dict[str, Any], *, supervise_only_final: bool) -> dict[str, list[int] | list[float]]:
+    def prepare_row(
+        row: dict[str, Any],
+        *,
+        supervise_only_final: bool,
+        system_prompt_preset: str = "original",
+    ) -> TokenizedExampleRow:
+        messages = [dict(message) for message in row["messages"]]
+        if system_prompt_preset != "original":
+            if not messages or messages[0].get("role") != "system":
+                raise ValueError(f"Expected {row['question_id']} to begin with a system message.")
+            if system_prompt_preset == "sft":
+                messages[0]["content"] = SFT_SYSTEM_PROMPT
+            elif system_prompt_preset == "comprehensive":
+                tool_names = [tool["function"]["name"] for tool in row["tools"]]
+                messages[0]["content"] = render_comprehensive_eval_system_prompt(tools=tool_names)
+            else:
+                raise ValueError(f"Unsupported system prompt preset: {system_prompt_preset!r}")
+
         tokenized = tokenize_sft_example(
             tokenizer,
-            messages=row["messages"],
+            messages=messages,
             tools=row["tools"],
             loss_weight_config=loss_weight_config,
             supervise_only_final=supervise_only_final,
@@ -187,13 +222,21 @@ def main() -> None:
         return tokenized
 
     dataset = source_dataset.map(
-        lambda row: prepare_row(row, supervise_only_final=False),
+        functools.partial(
+            prepare_row,
+            supervise_only_final=False,
+            system_prompt_preset="original",
+        ),
         remove_columns=source_dataset.column_names,
         desc="Rendering trajectories and building assistant-only labels",
     )
     if args.add_final_answer_only_view:
         final_answer_dataset = source_dataset.map(
-            lambda row: prepare_row(row, supervise_only_final=True),
+            functools.partial(
+                prepare_row,
+                supervise_only_final=True,
+                system_prompt_preset=args.final_answer_view_system_prompt_preset,
+            ),
             remove_columns=source_dataset.column_names,
             desc="Building final-answer-only training views",
         )
