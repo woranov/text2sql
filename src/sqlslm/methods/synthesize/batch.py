@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TextIO
+from uuid import uuid4
 
 import dotenv
 import httpx
@@ -491,9 +492,6 @@ async def _process_question(
     config: BatchConfig,
     candidate_semaphore: asyncio.Semaphore,
 ) -> QuestionRunOutcome:
-    if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=config):
-        return existing_outcome
-
     linking_attempts: list[CandidateAttempt] = []
     completion_attempts: list[CandidateAttempt] = []
 
@@ -552,6 +550,10 @@ async def _process_question(
                 ),
             ),
         )
+
+        for attempt in completion_attempts:
+            if attempt.results is not None:
+                persist_results(attempt.results, env.synthesis_dir / "all", file_name_suffix="-" + uuid4().hex[:8])
 
         best_completion = _pick_best_attempt(
             completion_selection_attempts, question_id=question_id, phase="full-completion"
@@ -720,26 +722,35 @@ async def batch_generate_traces_async(
     async def run_one(question_id: str) -> QuestionRunOutcome:
         log_path = question_log_paths[question_id]
         previous = previous_outcomes.get(question_id, {})
-        if existing_outcome := _existing_rejected_outcome(
-            previous_outcomes=previous_outcomes, question_id=question_id, config=cfg
-        ):
-            if isinstance(previous_model := previous.get("model"), str):
-                existing_outcome.model = previous_model
-            return await persist_one(existing_outcome)
-        if existing_outcome := _existing_accepted_outcome(env=env, question_id=question_id, config=cfg):
-            if isinstance(previous_model := previous.get("model"), str):
-                existing_outcome.model = previous_model
-            if log_path.exists():
-                existing_outcome.log_path = str(log_path.relative_to(output_dir))
-            return await persist_one(existing_outcome)
+        previous_status = previous.get("status")
+
+        force_retry = previous_status in {"cancelled", "failed"}
+
+        if not force_retry:
+            if existing_outcome := _existing_rejected_outcome(
+                previous_outcomes=previous_outcomes,
+                question_id=question_id,
+                config=cfg,
+            ):
+                if isinstance(previous_model := previous.get("model"), str):
+                    existing_outcome.model = previous_model
+                return await persist_one(existing_outcome)
+
+            if existing_outcome := _existing_accepted_outcome(
+                env=env,
+                question_id=question_id,
+                config=cfg,
+            ):
+                if isinstance(previous_model := previous.get("model"), str):
+                    existing_outcome.model = previous_model
+                if log_path.exists():
+                    existing_outcome.log_path = str(log_path.relative_to(output_dir))
+                return await persist_one(existing_outcome)
 
         with log_path.open("w", encoding="utf-8", buffering=1) as log_file:
             token = _TASK_STDOUT.set(log_file)
             try:
                 async with semaphore:
-                    # BIRD batches span many unrelated databases. Share a
-                    # high-performance pool among this question's parallel
-                    # candidates, then release it before moving on.
                     question_db_env = DbEnvironment(bird_db_infos)
                     question_env = replace(env, db_env=question_db_env)
                     try:
@@ -751,8 +762,10 @@ async def batch_generate_traces_async(
                         )
                     finally:
                         question_db_env.close()
+
                 outcome.log_path = str(log_path.relative_to(output_dir))
                 return await persist_one(outcome)
+
             except Exception as exc:
                 traceback.print_exc(file=log_file)
                 return await persist_one(
