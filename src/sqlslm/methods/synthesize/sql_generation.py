@@ -46,6 +46,14 @@ from .schemas import (
     StepResult,
     StepResults,
 )
+from .semantic_contracts import (
+    SemanticRuleSet,
+    patch_plans,
+    question_custom_rules,
+    semantic_rule_sets_for_question,
+    should_include_synthesis_evidence,
+    synthesis_evidence_for_question,
+)
 from .shared import (
     RENDER_SQL_WITH_RESULTS_FN,
     RESULTS_SUMMARY_FN,
@@ -79,35 +87,38 @@ You are an elite data engineer and SQL expert. Your task is to deeply analyze th
 
 <instructions>
 {% if is_multi_step %}
-1. Strict Objective Isolation (CRITICAL): You are employing query decomposition. Focus EXCLUSIVELY on generating the SQL required for the specific objective you are currently working on. Do not attempt to solve the overall user question or anticipate subsequent objectives unless they are explicitly part of your current state.
-2. CTE / Subquery Formulation: If this objective represents an intermediate calculation, draft it as a modular, executable query (e.g., a CTE) that can be tested and later combined.
+1. Strict Objective Isolation (CRITICAL): You are employing query decomposition. Focus EXCLUSIVELY on generating the SQL required for the specific objective you are currently working on. Do not solve subsequent objectives. However, an intermediate query must preserve the semantic population required by the overall decomposition plan. If the current objective produces a per-entity metric that will later be averaged, ranked, compared, or counted, construct the intermediate result over the full entity population required by that later operation, including zero-match entities unless the question explicitly excludes them.
+2. CTE / Subquery Formulation: If this objective represents an intermediate calculation, draft it as a modular, executable query (e.g., a CTE) that can be tested and later combined. Its rows must have the correct grain AND population for downstream objectives; a locally correct aggregate that silently drops entities needed by a later average/ranking is not a valid intermediate result.
 {% else %}
 1. Completeness: Ensure the generated query returns all requested information without missing or extraneous data. If asked about an entity without stating a specific attribute (like name or ID), return both if available.
 2. Finality: This is a complete, standalone query — not a CTE or intermediate objective. It must directly and fully answer the user's question in a single executable statement.
 {% endif %}
-3. Precision: Output **only** the exact information requested. The final SQL projection must contain only the explicitly requested columns, with no additional fields or metadata. Avoid unnecessary joins, subqueries, or aggregations unless they are essential to fulfill the request.
+3. Precision: Output **only** the exact information requested. The final SQL projection must contain only the explicitly requested columns, with no additional fields or metadata. Preserve the order in which requested outputs are stated by the user unless the question explicitly specifies a different ordering or the requested structure clearly requires otherwise. For example, if the user asks for "scene, act, and title", project `scene`, then `act`, then `title`. Avoid unnecessary joins, subqueries, or aggregations unless they are essential to fulfill the request.
 4. Schema Groundedness: Rely strictly on the schema metadata, selected columns, and the provided schema linking logic.
 5. Accuracy: Ensure correct parentheses pairing, comma placement, and syntax specific to the requested Database Engine. Apply advanced operations (multi-table joins, window functions, date processing) efficiently where appropriate.
 6. Aliasing: Always use explicit aliasing for expressions. E.g., never do a bare `SELECT COUNT(*)`. Always alias it as `SELECT COUNT(*) AS count` -- ideally with a semantic name -- or similar. While you should prefer CTEs for intermediate calculations, if you use subqueries, ensure they are always properly aliased -- do not use anonymous subqueries.
 </instructions>
 
 <trajectory_protocol>
-The query plan is a finite decomposition of one stable user goal. The assigned
-`Objective i/n:` is the only top-level objective for this stage. Keep schema
-checks, query design, execution, and corrections within it; do not introduce a
-new objective or a second numbered plan. Use prose or `Checks:` bullets for
-local work. When working on `Objective n/n`, produce the final SQL answer once
-it has been validated.
+The query plan is a finite decomposition of one stable user goal. The assigned `Objective i/n:` is the only top-level objective for this stage. Keep schema checks, query design, execution, and corrections within it; do not introduce a new objective or a second numbered plan. Use prose or `Checks:` bullets for local work. When working on `Objective n/n`, produce the final SQL answer once it has been validated.
 </trajectory_protocol>
 
 <reasoning_process>
 Before invoking any tools, conduct your internal monologue inside <reasoning> tags. You must:
 1. Understand Intent: Summarize the core objective for the {% if is_multi_step %}CURRENT OBJECTIVE{% else %}entire question{% endif %}.
-2. Review Linked Schema: Map the objective to the explicitly Selected Columns provided in the prompt. Pay close attention to the schema linking reasoning — it dictates your join paths and aggregation rules.
+2. Review Linked Schema: Map the objective to the explicitly Selected Columns provided in the prompt. Pay close attention to the schema linking reasoning — it dictates your join paths, entity population, and aggregation requirements.
 3. Query Design: Outline the planned SQL structure (CTEs, SELECT, FROM, JOIN conditions, WHERE filters, GROUP BY/ORDER BY operations).
-4. Logic & Syntax Check: Explicitly verify the output-row entity and aggregation/ranking grain, AND/OR semantics for conditions stored on separate rows, temporal boundaries or latest-state logic, and duplicate-row behavior in joins.
+4. Logic & Syntax Check: Verify separately:
+   - what one output row represents;
+   - what entities can appear in the result;
+   - what rows contribute to each metric;
+   - whether zero-match entities must be preserved;
+   - whether joins change the measurement grain or duplicate entities.
+
+   Also verify AND/OR semantics for conditions stored on separate rows, temporal boundaries or latest-state logic, and whether relationship absence requires `NOT EXISTS` rather than testing a related value for zero/NULL.
+5. Semantic Validation: Successful execution and plausible-looking rows do not prove correctness. Before submitting, compare the executed query against the original requested outputs and independently verify the entity population, aggregation input rows, counted entity or metric expression, numerator/denominator populations, join multiplicity, and maximum/tie behavior that apply to this question. If exploration corrected an earlier interpretation, state the correction explicitly.
 {%- if enable_run_sql %}
-   * Exception: if the query has been executed before, you do not need to rerun it before proceeding.
+   * Exception: if the exact query has already been executed, you do not need to rerun it before proceeding.
 {%- endif %}
 </reasoning_process>
 
@@ -121,10 +132,30 @@ Comparisons against NULL always evaluate to UNKNOWN, which is treated as FALSE i
 - Never use `col = NULL` or `col <> NULL`. Always use `col IS NULL` / `col IS NOT NULL`.
 
 {%- if enable_run_sql %}
-**Empty Strings Saftey**
+**Empty Strings Safety**
 - If relevant (user asks for entities represented as free-form strings like titles, names, or codes), check for empty strings in addition to NULLs. Empty strings are often used as a sentinel for "no value" in real-world datasets.
 - If relevant to the question explicitly check for presence of empty strings using `run_sql`. Base on context -- if they should be avoided, filter them out explicitly: `col <> ''` or `col IS NOT NULL AND col <> ''`.
 {%- endif %}
+
+{% if enable_run_sql %}
+**Execution Feedback Is Diagnostic, Not Authoritative**
+Use SQL execution to test assumptions, reveal row cardinality, inspect stored representations, and detect mistakes. A successful or non-empty result does NOT establish that the query has the intended semantics.
+- After every exploratory execution, distinguish:
+  1. facts learned about the database representation; from
+  2. semantic constraints already established by the question, evidence, and schema.
+- Do not weaken, broaden, narrow, or replace an established semantic predicate merely because a different predicate returns plausible rows.
+- In particular:
+  * do not replace a dynamic MIN/MAX/subquery with the concrete value observed;
+  * do not replace a semantic contains predicate with equality to one observed composite value;
+  * do not broaden equality/prefix predicates into LIKE '%...%' based only on nearby values;
+  * do not abandon an evidence-specified column for another column merely because the alternative query executes successfully.
+- Execution validates behavior of a candidate query; it does not redefine the question.
+{% endif %}
+
+**Requested Labels vs Stored Encodings**
+Database values used to identify, filter, join, group, or rank entities do not automatically define the final output representation.
+- When the user names a specific entity or category in natural language and the database stores that entity using an augmented or encoded label (for example, a name combined with an abbreviation, code, identifier, unit, prefix, or other metadata), use the stored value as needed for correct SQL semantics but return the user-requested representation unless the user asks for the stored label itself.
+- Do not expose additional database-specific suffixes, codes, identifiers, or metadata merely because they are part of the column used to identify the entity.
 
 **NOT IN With Nullable Subqueries**
 `x NOT IN (SELECT col FROM ...)` returns zero rows if any row in the subquery has `col IS NULL`, due to three-valued logic. This is almost never the intended behavior.
@@ -159,12 +190,12 @@ Joining before aggregating can multiply rows when the join is one-to-many, infla
 **Filtering on Aggregated Values**
 `WHERE` is evaluated before aggregation — you cannot filter on aggregate results in a WHERE clause. Use `HAVING` for post-aggregation filters (e.g., `HAVING COUNT(*) > 5`). Applying aggregate conditions in WHERE silently returns wrong results or a syntax error.
 
-**Never Hardcode Values Discovered During Exploration**
-Values surfaced by exploratory queries (a MAX result, a category encoding, a date literal) must never appear as hardcoded literals in the final SQL. Reference the previously executed queries from context as subqueries or CTEs instead.
+**Never Hardcode Derived Results Discovered During Exploration**
+Derived results surfaced by exploratory queries (an extremum, count, computed threshold, or data-dependent date) must never appear as hardcoded literals in the final SQL. Recompute them with subqueries or CTEs instead. A verified categorical encoding needed to translate a user concept (for example, a status code or indicator code) is a filter specification and may be used as a literal.
 
 BAD: `WHERE retain_percentile = 99` ← hardcodes a value found at runtime
 GOOD: `WHERE retain_percentile = (SELECT MAX(retain_percentile) FROM institution_details WHERE state = 'Connecticut')`
-The one exception is values stated explicitly in the original user question or evidence — those are part of the specification, not discovered at runtime.
+Values stated explicitly in the original user question or evidence are also part of the specification, not derived runtime results.
 
 **Establish Table Grain Before Aggregating**
 Before writing any aggregation over a table, explicitly ask: what does one row in this table represent? If the schema linking notes indicate that categorical columns contain "all/total" sentinel values alongside specific breakdown codes, the table stores multiple granularity levels simultaneously. Summing across all rows double-counts — the total rows already contain the sum of their breakdowns. Filter to a single consistent grain first, then aggregate.
@@ -177,7 +208,84 @@ Every question in this dataset has a non-empty answer. If a tested query returns
 For some questions, a zero-row result is valid. If a tested query returns zero rows, do not assume it is wrong — it may be the correct answer.
 {%- endif %}
 
-**Critical instruction for trace synthesis:** Apply these rules as internalized SQL expertise. Never reference them by rule number or name in your reasoning or review. Your output should reflect the underlying logic (e.g., "joining these tables before aggregating will duplicate rows, so I must use COUNT(DISTINCT id)" or "this column allows NULL, so a negative filter must account for that with OR col IS NULL") not the rule taxonomy ("Rule 4 applies here"). A well-trained engineer does not cite a style guide — they reason from first principles.
+{%- if semantic_rule_sets -%}
+{% if "grain_metric" in semantic_rule_sets %}
+**Per-Entity Metrics and Entity Populations**
+For every per-entity metric, establish separately:
+
+1. the entity represented by one metric row;
+2. the complete population of those entities required by the question;
+3. the child/event rows that contribute to the metric.
+
+Correct grain does not imply correct population. A query such as:
+
+```sql
+FROM child_rows
+WHERE <matching condition>
+GROUP BY child_rows.entity_fk
+```
+
+returns one row per entity having at least one surviving child row. It does not represent entities having zero matches.
+
+If the question requires the complete entity population — for example "each", "every", or "all" entities — construct that population from the canonical entity relation and preserve its rows while measuring matching child/event rows. Place child-match predicates so they restrict the metric without unintentionally removing parent entities.
+
+Choose the empty metric deliberately. `COUNT` can naturally produce 0 over an unmatched outer join; `AVG` or `SUM` may require explicit NULL handling such as `COALESCE` when the question defines the empty metric as zero.
+
+The same requirement applies when a per-entity metric is later averaged, ranked, compared, or counted: construct one metric row for every entity belonging to that outer operation's population before applying the outer aggregate or comparison.
+
+Only let matching child/event rows define the entity population when the question explicitly restricts the requested entities to those having such matches.
+{% endif %}
+{% if "query_scope" in semantic_rule_sets -%}
+**Query Scope and Filter Restriction**
+Do not add an unrequested category, subtype, or role filter merely because a similarly named schema column exists. Add such a restriction only when the question, evidence, or schema definition makes it part of the requested entity.
+{% endif %}
+{% if "join_value" in semantic_rule_sets -%}
+**Join Value and Cardinality**
+Verify every column belongs to the stated table, every join follows the full relationship path with known cardinality, and every categorical/date literal uses the exact supported encoding. Do not broaden a specific named value or exact category with partial matching, speculative variants, synonyms, or fuzzy matching; derive predicate specificity from the wording of the question. Do not assume an undeclared-unique join key is unique: deduplicate the entity side before a one-to-many counting join so repeated metadata rows cannot multiply facts. If an entity table also contains aggregate, regional, or summary rows, apply  schema-defined classifier (such as checking that region/classification is non-empty) so only the authentic entity class requested by the question remains. Decide case semantics explicitly for textual identity. If the task lists written name variants but excludes the canonical person/entity name, use a normalized comparison so capitalization-only copies of the canonical name are excluded too.
+{% endif %}
+{% if "compound_scope" in semantic_rule_sets -%}
+**Compound Scope and Independent Calculations**
+Audit each requested result independently: population, filters, measure, and output. Keep independently scoped calculations in separate CTEs or branches unless their shared scope has been proved; then combine only their results.
+{% endif %}
+{% if "negative_existence" in semantic_rule_sets -%}
+**Negative Existence and NULL-Safe Anti-Joins**
+Implement relationship absence as a NULL-safe anti-join or `NOT EXISTS`, not as a test that a related row has zero/NULL attributes. Preserve target entities with no child rows when the question includes them.
+{% endif %}
+{% if "evidence_predicate" in semantic_rule_sets -%}
+**Evidence-Defined Predicate and Exact Comparison**
+Compare every evidence-defined predicate with the SQL column, operator, and value. Preserve strict versus inclusive comparisons exactly; `>`, `>=`, and `=` are different specifications even when sample results look plausible. Preserve exact equality instead of broadening to speculative `LIKE` or fuzzy filters.
+{% endif %}
+{% if "discovered_value" in semantic_rule_sets -%}
+**Discovered Value and Recomputed Thresholds**
+Recompute database-derived extrema or thresholds inside the final SQL with a CTE/subquery. Never hardcode a derived result learned from an exploratory query.
+{% endif %}
+{% if "entity_identity" in semantic_rule_sets -%}
+**Entity Identity in Counts**
+When counting entities from a table that may contain multiple records per entity, count distinct entity identities rather than physical rows.
+- Do not assume the table's row primary key identifies the entity named in the question. Determine which column represents that entity and whether it repeats across records.
+- If the canonical entity identifier is nullable, `COUNT(DISTINCT id)` omits unidentified entities. When the available schema provides a reasonable fallback identity for those rows, construct an identity that prefers the canonical identifier and falls back only when it is absent. Conversely, do not use `COUNT(*)` when multiple rows can represent the same entity.
+{% endif %}
+{% endif %}
+{% if extra_rules %}
+**Extra Semantic Rules**
+{% for rule in extra_rules %}
+- {{ rule }}
+{% endfor %}
+{% endif %}
+**TEXT Equality Case Check**
+Before finalizing ANY equality predicate involving TEXT, explicitly determine whether casing is semantically meaningful.
+- For human-readable names, labels, descriptions, categories, and other semantic text, casing is non-semantic by default. Therefore use case-normalized equality:
+    LOWER(column) = LOWER('value')
+    LOWER(left_column) = LOWER(right_column)
+- Use plain case-sensitive `=` for TEXT only when the schema, question, or evidence establishes that case itself is meaningful, or when both operands are identifiers whose exact stored representation is part of their semantics.
+- This check is mandatory for every TEXT equality in WHERE and JOIN conditions. Do not substitute LIKE, substring, prefix, or fuzzy matching for equality.
+
+{%- if not is_multi_step or current_step == plan.steps|length - 1 %}
+**Requested Output Closure**
+Project only fields needed to represent the concepts explicitly requested by the question.
+- A schema column being related to a requested concept does not make it a requested output. Helper identifiers, suffixes, prefixes, codes, join keys, ranking fields, and filtering attributes must remain internal unless the question or evidence explicitly requires them.
+{%- endif %}
+**Critical instruction for trace synthesis:** Apply these rules as internalized SQL expertise. Never reference them by rule number, name, source, or system instruction in your reasoning or review. Your output should reflect the underlying logic (e.g., "joining these tables before aggregating will duplicate rows, so I must use COUNT(DISTINCT id)" or "this column allows NULL, so a negative filter must account for that with OR col IS NULL") and any correction should read as your own reflection based on the question, schema, or observed data. A well-trained engineer does not cite a style guide — they reason from first principles.
 </sql_rules>
 
 <tools_usage>
@@ -201,6 +309,16 @@ The schema and linked columns are fully specified in context. Draft the query di
 {{ render_results_summary(summary) | trim }}
 </context>
 {%- endif %}
+{%- if summary and summary.last_linking_reasoning %}
+
+<schema_linking_reasoning>
+The following is the reasoning already completed during schema linking for this objective.
+Treat schema-linking conclusions as prior evidence about the schema and intended semantics; independently derive and validate the SQL.
+Do not restart schema interpretation from scratch.
+
+{{ summary.last_linking_reasoning | trim }}
+</schema_linking_reasoning>
+{%- endif %}
 
 {% if not is_multi_step or current_step == plan.steps|length - 1 %}
 <review_block>
@@ -210,10 +328,44 @@ Before submitting the final SQL query to the user you **must explicitly** verify
 The review block must lead with `Review`:
 
 Review:
-1. The question asks for "[quote every requested output]", so each output row represents [entity] and contains exactly [columns]. The SQL [covers every requested part without extras / needs adjustment: ...]
+1. The question asks for "[quote every requested output in the order stated by the user]", so each output row represents [entity] and contains exactly [requested outputs]. Verify both the projection structure and the values presented to the user: internal database encodings used for filtering, joins, grouping, or ranking must not introduce extra codes, identifiers, suffixes, or metadata that the user did not request.
+   - For every projected column, point to the exact requested output concept that requires it. If a projected column has no independently requested role, remove it.
 2. The question wants [to find / count / list X]. The SQL operates at [row/entity/group] grain and [correctly implements this / needs adjustment because ...]. [For extremum queries: is the ranked measure per row or aggregated per entity, and are ties handled correctly?]
 3. The columns and joins used — [list them] — are all grounded in the schema linking analysis. [Everything checks out / I need to fix ... because ...]
-4. SQL pitfalls checked: [what was applied and why; what was not needed and why not].
+   - TEXT equality audit if applicable: enumerate every textual `=` predicate in the query. For each one, confirm either that it uses case-normalized equality or that case-sensitive identity is explicitly justified.
+4. SQL pitfalls checked: [what was applied and why; what was not needed and why not] Include all relevent sql_rules.{% if semantic_rule_sets %} Pay special attention to:{% endif %}
+{% if "grain_metric" in semantic_rule_sets %}
+   - Identify the requested entity population and the table/relation that supplies it.
+   - State whether entities with zero matching child/event rows are present immediately before the final per-entity aggregate, comparison, ranking, or outer aggregate.
+   - Confirm that the metric is computed from the intended child/event rows without using those rows to accidentally redefine the entity population.
+   - Remember that one row per surviving `entity_id` proves the grain, not the completeness of the population.
+{% endif %}
+{% if "output_ranking" in semantic_rule_sets %}
+   - Confirm the output identity is schema-declared unique/primary-keyed or is collapsed with the required aggregate before ranking, and that the final projection contains only requested fields.
+{% endif %}
+{% if "query_scope" in semantic_rule_sets %}
+   - Confirm every category, subtype, and role predicate is explicitly required; remove speculative narrowing filters.
+{% endif %}
+{% if "join_value" in semantic_rule_sets %}
+   - Confirm every selected/filter column's owning table, full join path, cardinality, exact stored literal, and required case semantics.
+{% endif %}
+{% if "compound_scope" in semantic_rule_sets %}
+   - Confirm each requested result has its own correct population, filters, measure, and output, without conditions leaking between independently scoped calculations.
+{% endif %}
+{% if "negative_existence" in semantic_rule_sets %}
+   - Confirm relationship absence uses a NULL-safe anti-join or `NOT EXISTS` while preserving target entities without children.
+{% endif %}
+{% if "evidence_predicate" in semantic_rule_sets %}
+   - Confirm the evidence-defined and final-SQL predicates use identical columns, values, and strict/inclusive operators.
+{% endif %}
+{% if "discovered_value" in semantic_rule_sets %}
+   - Confirm every database-derived extremum or threshold is recomputed inside the final SQL rather than copied from an exploratory result.
+{% endif %}
+{% if "entity_identity" in semantic_rule_sets %}
+   - Confirm that the counted unit is the entity named by the question rather than a physical table row.
+   - Check whether the same entity can occur in multiple rows and whether its canonical identifier can be NULL.
+   - Confirm that the chosen count neither duplicates repeated entities nor silently drops entities with missing canonical identifiers.
+{% endif %}
 </review_block>
 {% endif %}
 
@@ -286,11 +438,15 @@ Reference Question:
 {%- endif %}
 {%- if plan.steps|length > 1 %}
 
+
+Your generated plan:
+{{ plan.fixed_prose }}
+
 You are currently generating SQL for this objective:
 <current_objective>
 {{ plan.steps[current_step].fixed_step_initial_thought }}
 </current_objective>
-Or, phrased as a question: {{ plan.steps[current_step].step_as_user_question }}
+{# Or, phrased as a question: {{ plan.steps[current_step].step_as_user_question }} #}
 {%- if current_step == plan.steps|length - 1 %}
 
 This is the final objective in the decomposition plan. Your SQL must **precisely** answer the original user question:
@@ -303,7 +459,6 @@ Re-read all instructions in the system prompt carefully.
 
 Draft{% if enable_run_sql %} and test (if not run before){% endif %} the SQL. Think step by step.
 """
-
 # ruff: enable[E501]
 
 
@@ -325,6 +480,8 @@ class SystemPromptInput(TypedDict):
     enable_run_sql: bool
     prefill_content: str | None
     show_no_empty_result_rule: bool
+    semantic_rule_sets: frozenset[SemanticRuleSet]
+    extra_rules: list[str]
 
 
 class UserPromptInput(TypedDict):
@@ -406,7 +563,11 @@ def format_example(*, config: Config, state: SqlGenerationState) -> str:
         dialect="SQLite",
         schema=schema_context,
         question=state["example"].question,
-        evidence=state["example"].evidence if config.include_evidence else None,
+        evidence=(
+            synthesis_evidence_for_question(state["example"].question_id, state["example"].evidence)
+            if config.include_evidence and state["example"].evidence
+            else None
+        ),
         plan=state["query_plan"],
         current_step=state["current_step"],
         enable_run_sql=any(tool.name == "run_sql" for tool in config.tools.get_tools()),
@@ -433,6 +594,7 @@ def create_system_prompt(state: SqlGenerationState, *, config: Config, prefill_c
 
     result_may_be_empty = state["example"].current_sql.result.output_hash_ex == db_utils.EMPTY_RESULT_HASH
 
+    semantic_rule_sets = semantic_rule_sets_for_question(state["example"].question_id)
     prompt_input = SystemPromptInput(
         is_multi_step=len(state["query_plan"].steps) > 1,
         plan=state["query_plan"],
@@ -452,6 +614,8 @@ def create_system_prompt(state: SqlGenerationState, *, config: Config, prefill_c
         enable_schema_tools=has_schema_tools,
         enable_run_sql=has_run_sql_tool,
         show_no_empty_result_rule=not result_may_be_empty,
+        semantic_rule_sets=semantic_rule_sets,
+        extra_rules=question_custom_rules(state["query_plan"].question_id, phase="sql_generation"),
     )
     prompt = SYSTEM_PROMPT_TEMPLATE.render(prompt_input)
 
@@ -535,6 +699,7 @@ async def run_sql_generation(
     *,
     config: Config,
 ) -> StepResult:
+    query_plan = patch_plans(query_plan)
     db_meta = config.db_env.get_db_info(example.db_id)
 
     if current_step is None and summary and summary.per_step_submitted_sqls:
@@ -690,7 +855,12 @@ async def run_sql_gen_step_async(
     )
     config = Config(
         schema_detail="basic" if enable_schema_tools else "detailed",
-        include_evidence=False,
+        include_evidence=should_include_synthesis_evidence(
+            ex.question_id,
+            has_sql_tool=enable_run_sql,
+            has_schema_tools=enable_schema_tools,
+            default_heuristic=False,
+        ),
         tools=toolkit,
         db_env=env.db_env,
         search_env=env.search_env,
