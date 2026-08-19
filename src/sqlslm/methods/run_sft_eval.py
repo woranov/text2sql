@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from vllm.config.lora import MaxLoRARanks
+
 from sqlslm import models
 from sqlslm.bird import datasets
 from sqlslm.methods.config import ConfigArgs
@@ -43,7 +45,11 @@ CONDITIONS: dict[Condition, ConditionConfig] = {
         schema_detail="detailed",
         enable_search_env=False,
     ),
-    "no-tools": ConditionConfig(tools=(), schema_detail="detailed", enable_search_env=False),
+    "no-tools": ConditionConfig(
+        tools=(),
+        schema_detail="detailed",
+        enable_search_env=False,
+    ),
 }
 
 
@@ -112,7 +118,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _adapter_rank(adapter: Path) -> int:
+def _adapter_rank(adapter: Path) -> MaxLoRARanks:
     config_path = adapter / "adapter_config.json"
     if not config_path.is_file():
         raise FileNotFoundError(f"PEFT adapter config not found: {config_path}")
@@ -120,7 +126,7 @@ def _adapter_rank(adapter: Path) -> int:
     rank = config.get("r")
     if not isinstance(rank, int) or rank <= 0:
         raise ValueError(f"Invalid LoRA rank in {config_path}: {rank!r}")
-    return rank
+    return cast(MaxLoRARanks, rank)
 
 
 def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWithDataset:
