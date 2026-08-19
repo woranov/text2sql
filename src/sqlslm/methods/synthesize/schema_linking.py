@@ -883,7 +883,7 @@ async def run_linking_step_async(
         ex.question_id,
         has_sql_tool=enable_run_sql,
         has_schema_tools=enable_schema_tools,
-        default_heuristic=False,
+        default_heuristic=bool(not enable_run_sql and query_plan.steps[-1].required_comparisons),
     )
 
     if existing is not None and step != 0:

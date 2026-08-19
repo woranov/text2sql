@@ -103,7 +103,7 @@ class StepResults(BaseModel):
     enable_schema_tools: bool = True
     enable_run_sql: bool = True
     step_results: list[StepResult]
-    includes_evidence: bool = False
+    includes_evidence: bool | None = None
 
 
 class GeneratedSql(TypedDict):
