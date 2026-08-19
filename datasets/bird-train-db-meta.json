@@ -56314,7 +56314,7 @@
               "dtype": "INTEGER",
               "visible": true,
               "nullable": true,
-              "description": "In the 'person' table of the 'computer_student' database, the 'professor' column (integer type) indicates the role: 0 for professor, 1 for student.",
+              "description": "In the 'person' table of the 'computer_student' database, the 'professor' column (integer type) indicates the role: 1 for professor, 0 for student.",
               "sample_values": [
                 0,
                 1
