@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from statistics import median
@@ -19,7 +20,13 @@ from sqlslm.methods.sft import IGNORE_INDEX, SFT_SYSTEM_PROMPT, tokenize_sft_exa
 from sqlslm.methods.tools import AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 from .schemas import StepResults
-from .shared import assemble_final_trace, trace_path
+from .shared import (
+    assemble_final_trace,
+    assistant_markup_tag_names,
+    blacklisted_assistant_markup_tags,
+    strip_blacklisted_assistant_markup,
+    trace_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +49,13 @@ NATIVE_TOOL_PROTOCOL_TAG_RE = re.compile(
 )
 PARAGRAPH_SEPARATOR_RE = re.compile(r"(\n[ \t]*\n+)")
 REASONING_PARAGRAPH_BREAK_RE = re.compile(r"\n\s*\n+")
+REVIEW_HEADING_RE = re.compile(r"^\W*\bReview\b\W*:\s*$", re.IGNORECASE)
+REVIEW_POINT_FOUR_RE = re.compile(r"^(?P<indent>[ \t]*)4\.\s+")
+REVIEW_EXTRA_NUMBERED_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[5-9]|[1-9]\d+)\.\s+(?P<body>.+)$")
+REVIEW_ADDITIONAL_CHECK_RE = re.compile(
+    r"^[ \t]*(?:[-*]\s+)?(?:\*\*)?Additional checks?(?:\*\*)?\s*:\s*(?P<body>.*)$",
+    re.IGNORECASE,
+)
 
 
 def _percentile(values: list[int], percentile: float) -> int:
@@ -237,6 +251,65 @@ def _remove_repeated_reasoning_paragraphs(messages: list[dict[str, Any]], *, min
     return removed
 
 
+def _fold_extra_review_items_into_point_four(messages: list[dict[str, Any]]) -> int:
+    """Keep generated review blocks at four top-level points.
+
+    Historical prompts and occasional teacher completions place ``Additional
+    check`` prompts after the canonical fourth item. Teachers may preserve
+    those as standalone bullets or renumber them as points 5, 6, and so on. In
+    assembled SFT data, make those checks sub-bullets of point 4 instead.
+    """
+    folded = 0
+
+    def clean_block(match: re.Match[str]) -> str:
+        nonlocal folded
+        lines = match.group(2).splitlines()
+        in_review = False
+        point_four_indent: str | None = None
+
+        for index, line in enumerate(lines):
+            if REVIEW_HEADING_RE.fullmatch(line):
+                in_review = True
+                point_four_indent = None
+                continue
+            if not in_review:
+                continue
+
+            if point_four_match := REVIEW_POINT_FOUR_RE.match(line):
+                point_four_indent = point_four_match.group("indent")
+                continue
+            if point_four_indent is None:
+                continue
+
+            additional_match = REVIEW_ADDITIONAL_CHECK_RE.match(line)
+            numbered_match = REVIEW_EXTRA_NUMBERED_RE.match(line)
+            if additional_match is not None:
+                body = additional_match.group("body").strip()
+            elif numbered_match is not None and len(numbered_match.group("indent")) <= len(point_four_indent):
+                body = numbered_match.group("body").strip()
+                body = re.sub(
+                    r"^(?:\*\*)?Additional checks?(?:\*\*)?\s*:\s*",
+                    "",
+                    body,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                continue
+
+            lines[index] = f"{point_four_indent}   - {body}" if body else f"{point_four_indent}   -"
+            folded += 1
+
+        body = "\n".join(lines)
+        return f"{match.group(1)}{body}{match.group(3)}"
+
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
+            continue
+        message["content"] = RE_REASONING_BLOCK.sub(clean_block, content)
+
+    return folded
+
+
 def _remove_synthesis_only_tool_language(messages: list[dict[str, Any]]) -> None:
     """Drop paragraphs that expose internal terminal tool names to SFT labels.
 
@@ -284,6 +357,14 @@ def _remove_native_tool_protocol_tags(messages: list[dict[str, Any]]) -> None:
         message["content"] = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", cleaned).strip()
 
 
+def _remove_blacklisted_assistant_markup(messages: list[dict[str, Any]]) -> None:
+    """Strip known provider/meta tags while preserving HTML, placeholders, and comparisons."""
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(content := message.get("content"), str):
+            continue
+        message["content"] = strip_blacklisted_assistant_markup(content)
+
+
 def _validate_no_synthesis_protocol(messages: list[dict[str, Any]], *, question_id: str) -> None:
     for message in messages:
         role = message.get("role")
@@ -297,6 +378,9 @@ def _validate_no_synthesis_protocol(messages: list[dict[str, Any]], *, question_
 
         if role == "assistant" and isinstance(content, str) and NATIVE_TOOL_PROTOCOL_TAG_RE.search(content):
             raise ValueError(f"Native tool protocol markup survived assembly for {question_id}.")
+
+        if role == "assistant" and isinstance(content, str) and (tags := blacklisted_assistant_markup_tags(content)):
+            raise ValueError(f"Blacklisted assistant markup survived assembly for {question_id}: {sorted(tags)}.")
 
         if role == "tool" and message.get("name") in SYNTHESIS_ONLY_TOOL_NAMES:
             raise ValueError(f"Synthesis-only tool response survived assembly for {question_id}.")
@@ -440,6 +524,7 @@ def _assemble_rows(
     missing_trace_ids: list[str] = []
     tool_schemas_by_config: dict[tuple[bool, bool], list[dict[str, Any]]] = {}
     cleanup_counts = {
+        "extra_review_items_folded": 0,
         "redundant_tool_pairs_removed": 0,
         "repeated_reasoning_paragraphs_removed": 0,
         "unterminated_sql_fences_repaired": 0,
@@ -469,6 +554,7 @@ def _assemble_rows(
         _normalize_reasoning_whitespace(messages)
         _remove_synthesis_only_tool_language(messages)
         _remove_native_tool_protocol_tags(messages)
+        _remove_blacklisted_assistant_markup(messages)
         assert results.step_results[-1].sql_trace is not None
         cleanup_counts["unterminated_sql_fences_repaired"] += _close_unterminated_sql_fences(
             messages,
@@ -479,6 +565,7 @@ def _assemble_rows(
         _normalize_tool_call_arguments(messages)
         cleanup_counts["redundant_tool_pairs_removed"] += _remove_redundant_tool_pairs(messages)
         cleanup_counts["repeated_reasoning_paragraphs_removed"] += _remove_repeated_reasoning_paragraphs(messages)
+        cleanup_counts["extra_review_items_folded"] += _fold_extra_review_items_into_point_four(messages)
         _normalize_reasoning_whitespace(messages)
         _validate_no_synthesis_protocol(messages, question_id=question_id)
 
@@ -541,12 +628,20 @@ def assemble_fine_tuning_dataset(
 
     token_counts = [row["token_count"] for row in rows]
     assistant_token_counts = [row["assistant_token_count"] for row in rows]
+    assistant_markup_tags = Counter(
+        tag
+        for row in rows
+        for message in row["messages"]
+        if message.get("role") == "assistant" and isinstance(message.get("content"), str)
+        for tag in assistant_markup_tag_names(message["content"])
+    )
     tool_names = sorted({tool["function"]["name"] for row in rows for tool in row["tools"]})
     summary = {
         "accepted_outcomes": len(accepted_question_ids),
         "exported_trajectories": len(rows),
         "missing_trace_ids": missing_trace_ids,
         **cleanup_counts,
+        "assistant_markup_tags": dict(sorted(assistant_markup_tags.items())),
         "tokenizer": tokenizer_name,
         "tools": tool_names,
         "total_tokens": sum(token_counts),
