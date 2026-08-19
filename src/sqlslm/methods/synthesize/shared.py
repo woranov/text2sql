@@ -6,7 +6,7 @@ import re
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import dotenv
 import yaml
@@ -33,16 +33,67 @@ from sqlslm import models, optimize_sql
 from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.envs import DbEnvironment, SemanticSearchEnvironment
 from sqlslm.methods.state import CustomStateLangchain as CustomState
+from sqlslm.methods.synthesize.semantic_contracts import patch_plans
 from sqlslm.methods.tools import LLMInputError
 
 from .decomposition import QueryPlan
-from .schemas import Environment, MiddlewareContext, ResultsSummary, StepResults
+from .schemas import Environment, LinkingTrace, MiddlewareContext, ResultsSummary, SqlTrace, StepResults
 
 dotenv.load_dotenv()
 
 warnings.filterwarnings("ignore", category=UserWarning, module="pydantic.*")
 
 logger = logging.getLogger(__name__)
+
+
+ASSISTANT_MARKUP_TAG_RE = re.compile(
+    r"<(?P<closing>/)?(?P<name>[A-Za-z][A-Za-z0-9:_-]*)(?:\s+[^<>]*?)?\s*/?>",
+    re.IGNORECASE,
+)
+INTERNAL_REASONING_BLOCK_RE = re.compile(
+    r"<(?:think|thinking)(?:\s+[^<>]*?)?>.*?</(?:think|thinking)\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+BLACKLISTED_ASSISTANT_MARKUP_TAGS = frozenset(
+    {
+        "context_hint",
+        "function",
+        "note",
+        "overrule",
+        "parameter",
+        "proceed",
+        "reasoning_process",
+        "review_block",
+        "submit",
+        "think",
+        "thinking",
+        "tool_call",
+    }
+)
+
+
+def assistant_markup_tag_names(text: str) -> list[str]:
+    """Return syntactically tag-like names without treating ``x < value`` as markup."""
+    return [match.group("name").casefold() for match in ASSISTANT_MARKUP_TAG_RE.finditer(text)]
+
+
+def blacklisted_assistant_markup_tags(text: str) -> set[str]:
+    return set(assistant_markup_tag_names(text)) & BLACKLISTED_ASSISTANT_MARKUP_TAGS
+
+
+def strip_blacklisted_assistant_markup(text: str) -> str:
+    """Remove known provider/synthesis markup while preserving useful visible content.
+
+    Complete Qwen internal-reasoning blocks contain private meta-reasoning and are
+    discarded. Other blacklisted wrappers lose only their tags, preserving their
+    visible content. HTML, SQL placeholders, and comparisons remain untouched.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        return "" if match.group("name").casefold() in BLACKLISTED_ASSISTANT_MARKUP_TAGS else match.group(0)
+
+    without_internal_reasoning = INTERNAL_REASONING_BLOCK_RE.sub("", text)
+    return ASSISTANT_MARKUP_TAG_RE.sub(replace, without_internal_reasoning)
 
 
 TEMP_WARNING_PREFIX = "__warning__"
@@ -103,7 +154,7 @@ def has_nonempty_reasoning(message: AnyMessage) -> bool:
 def has_tool_call_without_reasoning(results: StepResults) -> bool:
     """Detect tool calls that would teach the model to act without reasoning."""
     for step_result in results.step_results:
-        traces = [step_result.linking_trace]
+        traces: list[SqlTrace | LinkingTrace] = [step_result.linking_trace]
         if step_result.sql_trace is not None:
             traces.append(step_result.sql_trace)
         if any(
@@ -119,7 +170,7 @@ def cleanup_message(text: str, wrap_in_reasoning_tags: bool = True) -> str:
     if not text:
         return ""
 
-    cleaned_text = CLEANUP_RE.sub("", text)
+    cleaned_text = strip_blacklisted_assistant_markup(CLEANUP_RE.sub("", text))
 
     # Find all reasoning blocks (robust against malformed/multiple blocks)
     matches = list(RE_REASONING.finditer(cleaned_text))
@@ -246,6 +297,138 @@ def _tool_call_signature(message: AnyMessage) -> tuple[tuple[str, str], ...] | N
         )
         for call in message.tool_calls
     )
+
+
+_REVIEW_MARKER_RE = re.compile(
+    r"""
+    (?imx)
+    ^[ \t]*
+    (?:\#{1,6}[ \t]*)?       # ### Review
+    (?:[*_~`]+[ \t]*)?       # **Review**, __Review__, etc.
+    Review
+    (?:[ \t]*[*_~`]+)?       # closing markdown
+    [ \t]*:?[ \t]*
+    (?=\n|$)
+    """,
+    re.VERBOSE,
+)
+
+
+def _repair_lazy_retry_reasoning_from_review(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """
+    Repair retries that restart at a Review section instead of repeating the
+    reasoning that preceded it.
+
+    This intentionally preserves the raw failure/retry structure. Run it
+    BEFORE ``cleanup_trace()``, which can then remove the failed assistant
+    attempt and its error tool message.
+
+    Raw:
+
+        AI A:
+            <reasoning>
+            full reasoning...
+            Review:
+            review...
+            </reasoning>
+            submit_sql(...)
+
+        Tool error
+
+        AI B:
+            <reasoning>
+            **Review**
+            review...
+            <submit>...</submit>
+            </reasoning>
+            submit_sql(...)
+
+    After this function:
+
+        AI A
+        Tool error
+        AI B:
+            <reasoning>
+            full reasoning...
+            **Review**
+            review...
+            <submit>...</submit>
+            </reasoning>
+
+    After ``cleanup_trace()``:
+
+        AI B only, containing the complete repaired reasoning.
+    """
+
+    for i, current in enumerate(messages):
+        if current.type != "ai":
+            continue
+
+        current_review = _REVIEW_MARKER_RE.search(current.text)
+        if current_review is None:
+            continue
+
+        # The retry must begin substantively at Review. Otherwise it is a
+        # normal message that merely happens to contain a Review section.
+        before_current_review = current.text[: current_review.start()]
+        before_current_review = re.sub(
+            r"^\s*<reasoning\b[^>]*>\s*",
+            "",
+            before_current_review,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if before_current_review.strip():
+            continue
+
+        # Find the AI message responsible for the immediately preceding error.
+        # Normally this is AI -> Tool(error) -> AI, but allow intervening
+        # warning/tool bookkeeping messages as long as we do not cross another
+        # assistant or human turn.
+        previous_ai: AIMessage | None = None
+
+        for j in range(i - 1, -1, -1):
+            previous = messages[j]
+
+            if previous.type == "human":
+                break
+
+            if previous.type == "ai":
+                previous_ai = previous
+                break
+
+        if previous_ai is None:
+            continue
+
+        previous_review = _REVIEW_MARKER_RE.search(previous_ai.text)
+        if previous_review is None:
+            continue
+
+        # Prefix = everything the original attempt said before Review.
+        previous_prefix = previous_ai.text[: previous_review.start()].rstrip()
+
+        # Avoid carrying a closing reasoning tag if one somehow occurs before
+        # the Review marker in malformed historical traces.
+        previous_prefix = re.sub(
+            r"\s*</reasoning>\s*$",
+            "",
+            previous_prefix,
+            flags=re.IGNORECASE,
+        )
+
+        # Suffix = retry's Review section onward. Keep it verbatim because this
+        # is where the actual correction usually appears, e.g. <submit>.
+        current_suffix = current.text[current_review.start() :].lstrip()
+
+        # The prefix normally already contains the opening <reasoning> tag.
+        if re.match(r"^\s*<reasoning\b[^>]*>", previous_prefix, re.IGNORECASE):
+            repaired = f"{previous_prefix}\n\n{current_suffix}"
+        else:
+            repaired = f"<reasoning>\n{previous_prefix}\n\n{current_suffix}"
+
+        messages[i] = current.model_copy(update={"content": repaired})
+
+    return messages
 
 
 def _deduplicate_exact_tool_pairs(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
@@ -419,80 +602,163 @@ def _strip_repeated_stage_headers(
     return messages
 
 
-def _normalize_stage_protocol(messages: list[AnyMessage], plan: QueryPlan, step_idx: int) -> list[AnyMessage]:
-    """Add plan-derived stage structure without guessing at teacher reasoning."""
+def _normalize_stage_protocol(
+    messages: list[AnyMessage],
+    plan: QueryPlan,
+    step_idx: int,
+) -> list[AnyMessage]:
+    """Canonicalize stage headers without duplicating stale/raw protocol text."""
+
+    total_steps = len(plan.steps)
+    marker = f"Objective {step_idx + 1}/{total_steps}:"
+
+    def _replace_leading_stage_header(content: str) -> str:
+        """
+        Remove an existing leading Goal/Plan/Objective protocol block from the
+        reasoning body, regardless of its exact prose, then prepend the current
+        canonical header derived from ``plan``.
+
+        This is intentionally structural rather than exact-text based so that
+        patched plans, historical prompt versions, or paraphrased prefills do
+        not result in duplicated headers.
+        """
+        reasoning_match = re.match(
+            r"^(?P<open>\s*<reasoning\b[^>]*>)(?P<body>.*)$",
+            content,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if reasoning_match is None:
+            return content
+
+        open_tag = reasoning_match.group("open")
+        body = reasoning_match.group("body").lstrip("\n")
+
+        if step_idx == 0:
+            # Match a leading:
+            #
+            # Goal: ...
+            #
+            # Plan:
+            # ...
+            #
+            # Objective 1/n: ...
+            #
+            # The Goal/Plan prose is deliberately matched non-greedily and is
+            # not compared against the current plan text.
+            protocol_match = re.match(
+                rf"""
+                ^\s*
+                Goal:\s*.*?
+                \n\s*
+                (?:
+                    Plan:\s*.*?
+                    \n\s*
+                )?
+                Objective\s+1/{total_steps}:\s*[^\n]*
+                (?:\n\s*)?
+                """,
+                body,
+                flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
+            )
+
+            if protocol_match is not None:
+                body = body[protocol_match.end() :].lstrip("\n")
+
+        else:
+            # Later stages may contain either the canonical Objective i/n:
+            # heading or the historical "New Objective:" transition.
+            body = re.sub(
+                rf"""
+                ^\s*
+                (?:
+                    {re.escape(marker)}
+                    |
+                    New\ Objective:
+                )
+                \s*[^\n]*
+                (?:\n\s*)?
+                """,
+                "",
+                body,
+                count=1,
+                flags=re.IGNORECASE | re.VERBOSE,
+            ).lstrip("\n")
+
+        header = _protocol_header(plan, step_idx)
+        return f"{open_tag}\n{header}\n\n{body}"
+
+    # First canonicalize historical "New Objective:" labels anywhere in later
+    # stage messages. Some retries contain a completed previous-stage response
+    # followed by the transition in the same assistant turn, so these cannot
+    # always be treated as leading headers.
     if step_idx > 0:
-        # A trace can contain the same carried-forward transition in several
-        # retry messages. Canonicalize every occurrence, not only the first
-        # one, otherwise a later retry can reintroduce ``New Objective:``.
-        marker = f"Objective {step_idx + 1}/{len(plan.steps)}:"
         legacy_replaced_indices: set[int] = set()
+
         for index, message in enumerate(messages):
             if message.type != "ai":
                 continue
+
             content = re.sub(
                 r"(^|\n)New Objective:\s*",
                 lambda match: f"{match.group(1)}{marker} ",
                 message.text,
                 flags=re.IGNORECASE,
             )
+
             if content != message.text:
                 messages[index] = message.model_copy(update={"content": content})
                 legacy_replaced_indices.add(index)
     else:
         legacy_replaced_indices = set()
 
+    # Find the first substantive assistant reasoning message for this stage and
+    # ensure it carries exactly one canonical stage header.
     for index, message in enumerate(messages):
         if message.type != "ai" or not has_nonempty_reasoning(message):
             continue
 
-        if index in legacy_replaced_indices:
-            continue
-
         content = message.text
-        thought = plan.steps[step_idx].fixed_step_initial_thought
-        if step_idx == 0:
-            legacy_prefix = f"<reasoning>\n{plan.fixed_prose}\n\nObjective: {thought}"
-            if content.startswith(legacy_prefix):
-                content = "<reasoning>" + content[len(legacy_prefix) :]
-        else:
-            # Treat this as a structural transition rather than matching the
-            # generated thought verbatim: historical teacher retries often
-            # paraphrased the plan before emitting it.
-            legacy_heading = re.search(r"(?:^|\n)New Objective:\s*", content, re.IGNORECASE)
-            # Historical retries occasionally continued the *previous* SQL
-            # generation response before reaching the injected transition.
-            # Replacing the heading in place would put that completed
-            # Historical retries can contain a completed Objective N-1
-            # validation followed by the Objective N transition and tool
-            # call. Keep that one assistant turn intact: splitting it would
-            # create adjacent assistant messages, while prepending the new
-            # header reverses the causal order. Only canonicalize the
-            # transition label in place.
-            if legacy_heading is not None:
-                content = (
-                    content[: legacy_heading.start()]
-                    + f"\nObjective {step_idx + 1}/{len(plan.steps)}: "
-                    + content[legacy_heading.end() :].lstrip()
-                )
-                messages[index] = message.model_copy(update={"content": content})
-                return messages
 
-        reasoning_start = content.find(">") + 1
-        if reasoning_start <= 0:
-            return messages
-        header = _protocol_header(plan, step_idx)
-        body = content[reasoning_start:].lstrip("\n")
-        if not body.startswith(header):
-            # SQL-stage prefills historically supplied only ``Objective i/n:``
-            # while linking supplied the full thought. Normalize either form
-            # to one canonical header rather than stacking both.
-            marker = f"Objective {step_idx + 1}/{len(plan.steps)}:"
-            body = re.sub(rf"^{re.escape(marker)}\s*", "", body, count=1)
-            content = content[:reasoning_start] + f"\n{header}\n\n" + body
-        messages[index] = message.model_copy(update={"content": content})
+        if index in legacy_replaced_indices:
+            # A historical transition occurred somewhere inside this message.
+            # If it is not the leading stage header, preserve the causal order
+            # and only canonicalize the label in place.
+            reasoning_match = re.match(
+                r"^\s*<reasoning\b[^>]*>\s*",
+                content,
+                flags=re.IGNORECASE,
+            )
+            if reasoning_match is None:
+                continue
+
+            body = content[reasoning_match.end() :]
+            leading_marker = re.match(
+                rf"^\s*{re.escape(marker)}",
+                body,
+                flags=re.IGNORECASE,
+            )
+
+            if leading_marker is None:
+                # The Objective transition occurs later in the same reasoning
+                # block after previous-stage material. Do not prepend a new
+                # header before that material.
+                messages[index] = message.model_copy(update={"content": content})
+                return _strip_repeated_stage_headers(
+                    messages,
+                    plan,
+                    step_idx,
+                    keep_first=True,
+                )
+
+        messages[index] = message.model_copy(update={"content": _replace_leading_stage_header(content)})
         break
-    return _strip_repeated_stage_headers(messages, plan, step_idx, keep_first=True)
+
+    return _strip_repeated_stage_headers(
+        messages,
+        plan,
+        step_idx,
+        keep_first=True,
+    )
 
 
 def _merge_adjacent_assistant_reasoning(
@@ -522,6 +788,95 @@ def _merge_adjacent_assistant_reasoning(
         else:
             content = f"{previous_content}\n\n{current_content}"
     return current.model_copy(update={"content": content})
+
+
+def _remove_consecutive_duplicate_prefill(messages: list[AnyMessage], query_plan: QueryPlan) -> list[AnyMessage]:
+    def get_looking_for(s: int):
+        return ("Goal:", "Plan:", f"Objective {s}/{len(query_plan.steps)}:")
+
+    current_step = 1
+    seen = False
+
+    for i in range(len(messages) - 1):
+        if messages[i].type != "ai":
+            continue
+
+        looking_for = get_looking_for(current_step)
+        if all(check_str in messages[i].text for check_str in looking_for):
+            if not seen:
+                seen = True
+            else:
+                continue_from_idx = messages[i].text.find("\n", messages[i].text.find(looking_for[-1]), -1)
+                messages[i] = messages[i].model_copy(
+                    update={"content": "<reasoning>\n" + messages[i].text[continue_from_idx:].lstrip()}
+                )
+        else:
+            next_looking_for = get_looking_for(current_step + 1)
+            if all(check_str in messages[i].text for check_str in next_looking_for):
+                current_step += 1
+                seen = True
+
+    return messages
+
+
+def _remove_repeated_leading_current_objective_text(
+    messages: list[AnyMessage], query_plan: QueryPlan
+) -> list[AnyMessage]:
+    """
+    sometimes, agent repeats current objective text in every message. e.g.,
+
+    M0:
+    <reasoning>
+    ...
+    Objective 2/2: Next, I need to check each recipient's birth country and calculate the percentage ...
+
+    I need to find the birth_country column in the Person table and verify what values are stored for USA. Let me ...
+    </reasoning>
+    M1:
+    <reasoning>
+    Next, I need to check each recipient's birth country and calculate the percentage of those born in the USA.
+    ...
+    </reasoning>
+    M3...
+    """
+
+    try:
+        current_step, current_objective = next(
+            (i + 1, cast(str, query_plan.steps[i].fixed_step_initial_thought))
+            for i in range(len(query_plan.steps))
+            if query_plan.steps[i].fixed_step_initial_thought
+        )
+    except StopIteration:
+        return messages
+
+    seen = False
+
+    def get_next_objective(step: int) -> str | None:
+        next_step = step + 1
+        if next_step <= len(query_plan.steps):
+            return query_plan.steps[next_step - 1].fixed_step_initial_thought
+        return None
+
+    for i in range(len(messages)):
+        if messages[i].type != "ai":
+            continue
+
+        if current_objective and current_objective in messages[i].text:
+            if not seen:
+                seen = True
+            else:
+                continue_from_idx = messages[i].text.find("\n", messages[i].text.find(current_objective), -1)
+                messages[i] = messages[i].model_copy(
+                    update={"content": "<reasoning>\n" + messages[i].text[continue_from_idx:].lstrip()}
+                )
+        else:
+            next_objective = get_next_objective(current_step)
+            if next_objective and next_objective in messages[i].text:
+                current_step += 1
+                current_objective = next_objective
+                seen = True
+
+    return messages
 
 
 class LiveCleanupMiddleware[StateT: AgentState](AgentMiddleware[StateT, MiddlewareContext]):
@@ -977,8 +1332,10 @@ def load_results(question_id: str, synthesis_dir: Path) -> StepResults | None:
     return StepResults.model_validate_json(p.read_text()) if p.exists() else None
 
 
-def persist_results(results: StepResults, synthesis_dir: Path) -> Path:
+def persist_results(results: StepResults, synthesis_dir: Path, file_name_suffix: str = "") -> Path:
     p = trace_path(results.question_id, synthesis_dir)
+    p = p.with_name(p.stem + file_name_suffix + p.suffix)
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(results.model_dump_json())
     with p.with_suffix(".yaml").open("w") as f:
         yaml.safe_dump(results.model_dump(), f, sort_keys=False)
@@ -991,6 +1348,8 @@ def assemble_final_trace(results: StepResults) -> list[AnyMessage]:
     out = list[AnyMessage]()
     final_sql: str | None = None
 
+    results = results.model_copy(update={"query_plan": patch_plans(results.query_plan)})
+
     for step_result in results.step_results:
         assert step_result.sql_trace is not None
         is_initial_trace = not out
@@ -998,8 +1357,9 @@ def assemble_final_trace(results: StepResults) -> list[AnyMessage]:
             step_result.linking_trace.messages,
             preserve_initial_warning_prefill=is_initial_trace,
         )
+        sql_trace_messages = _repair_lazy_retry_reasoning_from_review(step_result.sql_trace.messages)
         sql_messages = cleanup_trace(
-            step_result.sql_trace.messages,
+            sql_trace_messages,
             preserve_initial_warning_prefill=False,
         )
         assert linking_messages and linking_messages[0].type == "human"
@@ -1059,7 +1419,7 @@ def assemble_final_trace(results: StepResults) -> list[AnyMessage]:
             # commonly begin by replaying that same summary as context; the
             # old implementation popped it and then sliced it away, silently
             # swallowing the completed-stage reasoning before the transition.
-            linking_body = linking_messages[1:]
+            linking_body = linking_messages[1:-1]
             if linking_body and out[-1].type == "ai" and not out[-1].tool_calls and linking_body[0].type == "ai":
                 if out[-1].text.strip() == linking_body[0].text.strip():
                     linking_body = linking_body[1:]
@@ -1087,5 +1447,8 @@ def assemble_final_trace(results: StepResults) -> list[AnyMessage]:
     assert final_sql is not None
     answer_block = f"<answer>\n```sql\n{final_sql}\n```\n</answer>"
     out[-1].content += f"\n\n{answer_block}"
+
+    out = _remove_consecutive_duplicate_prefill(out, results.query_plan)
+    out = _remove_repeated_leading_current_objective_text(out, results.query_plan)
 
     return out
