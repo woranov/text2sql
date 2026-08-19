@@ -31,5 +31,6 @@ backup/
 outputs/**/*.parquet
 synthesis/
 *qdrant/
+evals/**/*.parquet
 
 .env

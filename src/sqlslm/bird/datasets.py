@@ -1,6 +1,7 @@
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, override
 
 from sqlslm.bird import paths
 from sqlslm.config import config
@@ -117,9 +118,15 @@ BIRD_TRAIN_POLISHED = BirdDataset(
 )
 
 BIRD_TRAIN_POLISHED_TRAIN_SPLIT = BirdDataset(
-    name="bird-train-polished-train-split",
+    name="bird-train-polished-unaudited-train-split",
     databases=BIRD_DB_TRAIN,
     annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.train.jsonl",
+)
+
+BIRD_TRAIN_POLISHED_AUDITED_TRAIN_SPLIT = BirdDataset(
+    name="bird-train-polished-train-split",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.train.audited.jsonl",
 )
 
 BIRD_TRAIN_POLISHED_DEV_SPLIT = BirdDataset(
@@ -135,7 +142,7 @@ BIRD_TRAIN_POLISHED_DEV_200 = BirdDataset(
 )
 
 
-database_map_user: dict[BirdDatabaseName, BirdDatabases] = {
+database_map_user: dict[str, BirdDatabases] = {
     "train": BIRD_DB_TRAIN,
     "dev": BIRD_DB_DEV,
 }
@@ -155,7 +162,8 @@ dataset_map_user = {
     "train-filtered": BIRD_TRAIN_FILTERED,
     "train-merged": BIRD_TRAIN_MERGED,
     "train-polished": BIRD_TRAIN_POLISHED,
-    "train-custom-split-train": BIRD_TRAIN_POLISHED_TRAIN_SPLIT,
+    "train-custom-split-train-unaudited": BIRD_TRAIN_POLISHED_TRAIN_SPLIT,
+    "train-custom-split-train": BIRD_TRAIN_POLISHED_AUDITED_TRAIN_SPLIT,
     "train-custom-split-dev": BIRD_TRAIN_POLISHED_DEV_SPLIT,
     "train-custom-split-dev-200": BIRD_TRAIN_POLISHED_DEV_200,
     "dev-20240627": BIRD_DEV_ORIGINAL,
@@ -165,33 +173,47 @@ dataset_map_user = {
 dataset_map = {dataset.name: dataset for dataset in dataset_map_user.values()}
 
 
-def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs):
+def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs: dict[str, Any]):
     class ResolveDatasetAction(argparse.Action):
-        def __call__(self, parser, namespace, values, option_string=None):
+        @override
+        def __call__(
+            self,
+            parser: argparse.ArgumentParser,
+            namespace: argparse.Namespace,
+            values: str | Sequence[Any] | None,
+            option_string: str | None = None,
+        ) -> None:
             assert isinstance(values, str)
             setattr(namespace, self.dest, dataset_map_user[values])
 
-    parser.add_argument(
-        "--dataset",
-        choices=list(dataset_map_user.keys()),
-        action=ResolveDatasetAction,
-        help="the dataset to use",
-        required="default" not in add_argument_kwargs,
-        **add_argument_kwargs,
-    )
+    parser_kwargs: Any = {
+        "choices": list(dataset_map_user.keys()),
+        "action": ResolveDatasetAction,
+        "help": "the dataset to use",
+        "required": "default" not in add_argument_kwargs,
+    } | add_argument_kwargs
+
+    parser.add_argument("--dataset", **parser_kwargs)
 
 
-def add_parser_database_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs):
+def add_parser_database_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs: dict[str, Any]):
     class ResolveDatabaseAction(argparse.Action):
-        def __call__(self, parser, namespace, values, option_string=None):
+        @override
+        def __call__(
+            self,
+            parser: argparse.ArgumentParser,
+            namespace: argparse.Namespace,
+            values: str | Sequence[Any] | None,
+            option_string: str | None = None,
+        ) -> None:
             assert isinstance(values, str)
             setattr(namespace, self.dest, database_map_user[values])
 
-    parser.add_argument(
-        "--database",
-        choices=list(database_map_user.keys()),
-        action=ResolveDatabaseAction,
-        help="the database to use",
-        required="default" not in add_argument_kwargs,
-        **add_argument_kwargs,
-    )
+    parser_kwargs: Any = {
+        "choices": list(database_map_user.keys()),
+        "action": ResolveDatabaseAction,
+        "help": "the database to use",
+        "required": "default" not in add_argument_kwargs,
+    } | add_argument_kwargs
+
+    parser.add_argument("--database", **parser_kwargs)

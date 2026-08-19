@@ -95,7 +95,7 @@ def build_node_fqn_map(expression: exp.Expr, schema_map: models.SchemaCaseMappin
     return fqn_map
 
 
-def build_equivalence_classes(relationships: list[db_metadata.Relationship]) -> dict[str, str]:
+def build_equivalence_classes(relationships: list[models.Relationship]) -> dict[str, str]:
     """
     Uses Union-Find to build equivalence classes of columns based on FK relationships.
     Handles composite keys elegantly by zipping pairs together.
@@ -530,7 +530,7 @@ def extract_comparisons(
     return ValueComparisons(comparisons=filtered_comparisons)
 
 
-def extract_comparisons_from_sql(sql: str | exp.Expr, meta: db_metadata.DbInfo) -> ValueComparisons:
+def extract_comparisons_from_sql(sql: str | exp.Expr, meta: models.DbInfo) -> ValueComparisons:
     """
     Standalone helper to parse a SQL string and extract its comparisons.
     """
@@ -716,7 +716,7 @@ def _merge_trivial_steps(steps: list[QueryComposition]) -> list[QueryComposition
 
 def build_query_plan(
     ex: models.ExampleEntry,
-    meta: db_metadata.DbInfo,
+    meta: models.DbInfo,
     generate_thoughts: bool = False,
     merge_trivial_steps: bool = False,
 ) -> QueryPlan:
@@ -921,24 +921,7 @@ def build_query_plan(
     #     generate_thoughts = False
 
     if generate_thoughts:
-        output = cast(
-            DecomposedStepThoughts,
-            llm.invoke(
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": USER_PROMPT_TEMPLATE.render(
-                            dialect=opt.DIALECT,
-                            schema=db_schema.get_basic_schema_info(meta),
-                            question=plan.question,
-                            steps=plan.steps,
-                        ),
-                    },
-                ]
-            ),
-        )
-        plan = plan.apply_generated_steps(output)
+        return generate_plan_thoughts(plan, meta)
         # print("generated thoughts applied to plan")
         # devtools.pprint(output)
 
@@ -1153,36 +1136,144 @@ llm = ChatOpenAI(
 ).with_structured_output(DecomposedStepThoughts, method="json_schema")
 
 
+def generate_plan_thoughts(plan: QueryPlan, meta: models.DbInfo) -> QueryPlan:
+    output = cast(
+        DecomposedStepThoughts,
+        llm.invoke(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": USER_PROMPT_TEMPLATE.render(
+                        dialect=opt.DIALECT,
+                        schema=db_schema.get_basic_schema_info(meta),
+                        question=plan.question,
+                        steps=plan.steps,
+                    ),
+                },
+            ]
+        ),
+    )
+    return plan.apply_generated_steps(output)
+
+
 def decompose_one(
     ex: models.ExampleEntry,
-    meta: db_metadata.DbInfo,
+    meta: models.DbInfo,
     base_plan: QueryPlan | None = None,
     force: bool = False,
     merge_trivial: bool = False,
     generate_thoughts: bool = True,
 ) -> QueryPlan:
-    step_instructions: DecomposedStepThoughts | None = None
-
-    if base_plan and base_plan.steps_plan_as_prose and not force:
-        step_instructions = DecomposedStepThoughts(
-            steps_initial_thoughts=[cast(str, step.step_initial_thought) for step in base_plan.steps],
-            initial_steps_plan_as_prose=base_plan.steps_plan_as_prose,
-            steps_as_user_questions=[cast(str, step.step_as_user_question) for step in base_plan.steps],
+    if force or base_plan is None:
+        return build_query_plan(
+            ex,
+            meta,
+            generate_thoughts=generate_thoughts,
+            merge_trivial_steps=merge_trivial,
         )
-        generate_thoughts = False
 
-    plan = build_query_plan(ex, meta, generate_thoughts=generate_thoughts, merge_trivial_steps=merge_trivial)
+    patch_revision = next(
+        (revision for revision in reversed(ex.revisions) if revision.step_name == "manual_dataset_patch"),
+        None,
+    )
 
-    if not generate_thoughts and step_instructions:
-        # not regenerating thoughts, but have existing ones from the base plan -- apply them
-        plan = plan.apply_generated_steps(step_instructions)
+    # Completely untouched example: preserve the existing plan byte-for-byte
+    # rather than rebuilding it with the current decomposition implementation.
+    if patch_revision is None:
+        return base_plan
 
-    return plan
+    changed_fields = set((patch_revision.metadata or {}).get("changed_fields", []))
+
+    # If SQL did not change, the structural decomposition remains valid.
+    # Only synchronize the annotation-level fields.
+    if "sql" not in changed_fields:
+        steps = base_plan.steps
+
+        # Single-step plans use the original question directly as their
+        # step_as_user_question, so keep that synchronized as well.
+        if "question" in changed_fields and len(steps) == 1:
+            steps = [steps[0].model_copy(update={"step_as_user_question": ex.question})]
+
+        return base_plan.model_copy(
+            update={
+                "question": ex.question,
+                "evidence": ex.evidence,
+                "steps": steps,
+            }
+        )
+
+    # SQL was manually corrected: rebuild only this plan's deterministic
+    # structural information from the corrected SQL.
+    plan = build_query_plan(
+        ex,
+        meta,
+        generate_thoughts=False,
+        merge_trivial_steps=merge_trivial,
+    )
+
+    if base_plan.steps_plan_as_prose:
+        old_shape = [(step.name, step.type) for step in base_plan.steps]
+        new_shape = [(step.name, step.type) for step in plan.steps]
+
+        if old_shape == new_shape:
+            steps = [
+                new_step.model_copy(
+                    update={
+                        "step_initial_thought": old_step.step_initial_thought,
+                        "step_as_user_question": (
+                            plan.question if len(plan.steps) == 1 else old_step.step_as_user_question
+                        ),
+                    }
+                )
+                for old_step, new_step in zip(
+                    base_plan.steps,
+                    plan.steps,
+                    strict=True,
+                )
+            ]
+
+            return plan.model_copy(
+                update={
+                    "steps": steps,
+                    "steps_plan_as_prose": base_plan.steps_plan_as_prose,
+                }
+            )
+
+        logger.info(
+            "[%s] patched SQL changed decomposition %s -> %s; regenerating prose",
+            ex.question_id,
+            old_shape,
+            new_shape,
+        )
+
+    if not generate_thoughts:
+        return plan
+
+    output = cast(
+        DecomposedStepThoughts,
+        llm.invoke(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": USER_PROMPT_TEMPLATE.render(
+                        dialect=opt.DIALECT,
+                        schema=db_schema.get_basic_schema_info(meta),
+                        question=plan.question,
+                        steps=plan.steps,
+                    ),
+                },
+            ]
+        ),
+    )
+
+    return plan.apply_generated_steps(output)
 
 
 def decompose_all(
     examples: list[models.ExampleEntry],
-    meta: db_metadata.DatabaseInfos,
+    meta: models.DatabaseInfos,
     output_path: str | Path,
     force: bool = False,
     merge_trivial: bool = False,
@@ -1215,11 +1306,11 @@ def decompose_all(
                 )
             )
 
-        for future in tqdm(as_completed(futures), total=len(examples) - len(out), desc="Decomposing Examples"):
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Decomposing Examples"):
             try:
                 out.append(future.result())
             except Exception as e:
-                logger.error(f"Error processing example: {e}")
+                logger.exception(f"Error processing example: {e}")
 
     out = sorted(out, key=lambda p: int(p.question_id.split("/")[-1]))
     with open(output_path, "w", encoding="utf-8") as f:
