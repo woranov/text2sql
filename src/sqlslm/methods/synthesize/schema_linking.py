@@ -102,6 +102,7 @@ You are an elite data engineer and SQL expert. Your task is to deeply analyze da
   - Do not draft, sketch, or speculate about SQL for later objectives.
   - Do not infer columns, predicates, or stored values needed only by later objectives.
   - Even if the overall plan makes a later step seem obvious, leave it unresolved until that objective is assigned and its schema has been analyzed.
+  - On a later objective, begin from the preceding objective's established result grain and computation. Do not replace a grouped or deduplicated intermediate result with raw source rows. Identify how the new operation consumes that intermediate relation before adding new tables or predicates.
 2. Comprehensive Extraction (Objective-Scoped): Identify the complete set of columns required strictly for the CURRENT OBJECTIVE. This includes columns for the `SELECT` output, `WHERE` filters, `JOIN` conditions, `GROUP BY`, and `ORDER BY` clauses relevant *only* to this objective's logic.
 {% else %}
 1. Comprehensive Extraction: Identify the complete set of columns required for the ENTIRE query. This includes columns for the `SELECT` output, `WHERE` filters, `JOIN` conditions, `GROUP BY`, and `ORDER BY` clauses.
@@ -136,6 +137,21 @@ Before invoking any tools, conduct your internal monologue inside `<reasoning>` 
 1. Understand Intent: Decompose the user's objective.
 {% endif %}
 2. Reconcile Supporting Evidence: If evidence is supplied, parse each clause for useful column mappings or business definitions, but treat it as a fallible annotation rather than ground truth. The user question and your created query plan define the task. Ignore and explicitly correct evidence that contradicts their dates, entities, requested outputs, or logic. Use a non-conflicting hint to guide schema exploration for concepts it actually clarifies.
+{% if semantic_rule_sets %}
+**Required semantic checks for this objective**
+{% if "defined_metric" in semantic_rule_sets %}
+- Inspect the stored unit in metadata. If the question's threshold has a different unit (for example percent versus per-N), calculate the converted stored threshold explicitly before selecting columns.
+{% endif %}
+{% if "grain_metric" in semantic_rule_sets %}
+- State the intended grouping identity before choosing the source table. Verify whether several source rows can belong to one requested group; if so, preserve the group keys and aggregate first.
+{% endif %}
+{% if "evidence_predicate" in semantic_rule_sets %}
+- Copy each evidence-defined comparison exactly, including its operator, boundaries, and any wildcard placement. Do not replace it with a broader or narrower nearby value.
+{% endif %}
+{% if "join_value" in semantic_rule_sets %}
+- If the same requested concept appears in more than one table, inspect the competing fields and decide which relation owns the requested value at the required grain. Inspect available type/region/class fields before treating every row in an entity-like relation as a real entity.
+{% endif %}
+{% endif %}
 3. Map Entities & Compound Logic: For each domain/concept{% if is_multi_step %} in this objective{% endif %}, plan the exact JOIN paths and filters needed. Critically parse tool observations for compound business logic. If a definition requires multiple constraints, list all required columns. Record the actual owning table of every selected column; never relocate a column to a more convenient or similarly named table.
 4. Anticipate SQL Requirements: Apply <schema_linking_rules> explicitly. Before finalizing an aggregate or per-entity metric, state:
    - what one result row represents;
@@ -277,7 +293,9 @@ List the exact requested output fields and number of logical result sets. Identi
 Do not infer an extra category, subtype, or role predicate merely because a similarly named schema column exists. Add such a restriction only when the question, evidence, or schema definition makes it part of the requested entity.
 {% endif %}
 {% if "join_value" in semantic_rule_sets -%}
-Record the actual owning table of each selected column, the complete join path and cardinality, and the exact stored encoding of every filter value. A plausible same-named column or broadened categorical match is not equivalent. Never assume a join key is unique unless the schema declares it primary or unique. If an entity-side key can repeat before a one-to-many counting join, extract what is needed to deduplicate that entity side first. Check whether the apparent entity table also contains aggregate, regional, or summary rows and extract the schema-defined classifier (such as a region/type column) needed to keep only the entity class requested by the question. Decide whether textual identity is case-sensitive. When listing written name variants while excluding the canonical person/entity name, capitalization-only copies of that canonical name are exclusions too unless casing is explicitly meaningful.
+Record the actual owning table of each selected column, the complete join path and cardinality, and the exact stored encoding of every filter value. A plausible same-named column or broadened categorical match is not equivalent. When one field stores a person's or entity's full name, match the complete requested name in that field; do not replace it with an OR over independently matching name fragments. Never assume a join key is unique unless the schema declares it primary or unique. If an entity-side key can repeat before a one-to-many counting join, extract what is needed to deduplicate that entity side first. Check whether the apparent entity table also contains aggregate, regional, or summary rows and extract the schema-defined classifier (such as a region/type column) needed to keep only the entity class requested by the question. Decide whether textual identity is case-sensitive. When listing written name variants while excluding the canonical person/entity name, capitalization-only copies of that canonical name are exclusions too unless casing is explicitly meaningful.
+
+Use schema descriptions and small diagnostic queries to discover rather than guess relationship keys and value encodings. If several joins, duplicate representations of the same concept, or predicates are plausible, compare what each candidate represents, whether its keys repeat, whether the values disagree, and whether it changes the intended population. For an apparent entity relation, actively inspect any type, region, class, level, or similar discriminator that could distinguish real entities from aggregate/summary rows. A query merely returning rows does not validate its semantics.
 {% endif %}
 {% if "compound_scope" in semantic_rule_sets -%}
 **Compound Scope**
@@ -302,6 +320,12 @@ Explicitly check for exceptional encodings that could change SQL semantics, such
 - placeholder or special-case values.
 
 For numeric-looking TEXT columns used in arithmetic or aggregation, perform a simple sanity check before treating them as numeric. In SQLite, inspect values that cast to zero, for example with `SELECT DISTINCT ... WHERE CAST(... AS REAL) = 0`, because this can reveal both genuine zero values and non-numeric strings such as sentinel values that SQLite would otherwise coerce to zero. Preserve any columns needed to exclude or otherwise handle such invalid values.
+{% endif %}
+{% if "defined_metric" in semantic_rule_sets -%}
+**Defined Metrics, Units, and Scaling**
+Translate the requested metric into an explicit formula before choosing columns. Record the numerator, denominator, aggregation grain, unit of each operand, and any scale factor such as 100, 1,000, or 1,000,000. When non-conflicting supporting evidence supplies the formula, preserve its operators, operands, and aggregation grain exactly; do not add an intuitively related term merely because the schema contains it. Distinguish a stored total from a per-unit value and a ratio from a percentage. Extract every column needed to recompute the definition; do not substitute a similarly named precomputed field unless its schema definition is equivalent.
+
+When the formula or unit is not explicit, inspect column descriptions, related fields, and representative values. Compare plausible interpretations against their observed ranges and dimensional units, and state why the selected interpretation matches the wording. Convert thresholds into the stored column's unit before comparing them: a percentage is a fraction of 100, while a per-N rate is a fraction of N. Do not compare their displayed numbers directly or silently choose the first executable formula.
 {% endif %}
 {% if "entity_identity" in semantic_rule_sets -%}
 **Entity Identity in Counts**

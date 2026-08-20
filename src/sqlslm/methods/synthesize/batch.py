@@ -298,21 +298,34 @@ async def _run_model_candidate_tiers(
     question_id: str,
     phase: str,
     run_candidate: Callable[[str, int], Awaitable[CandidateAttempt]],
+    is_acceptable: Callable[[CandidateAttempt], bool] | None = None,
 ) -> tuple[list[CandidateAttempt], list[CandidateAttempt]]:
-    """Advance when a model tier has no candidate meeting its phase score threshold.
+    """Advance when a model tier has no acceptable candidate.
 
     The selected tier is the latest one that produced a usable trace. This
     ensures a fallback model is actually preferred over the lower-scoring model
     that triggered it, while retaining an earlier result if a fallback tier
     entirely errors.
+
+    Linking uses the phase score threshold. Completion may additionally supply
+    an oracle-backed acceptance predicate so a high self-grade cannot displace
+    a protocol-valid, BIRD-equivalent trace.
     """
+    if is_acceptable is None:
+
+        def meets_score_threshold(attempt: CandidateAttempt) -> bool:
+            return attempt.results is not None and attempt.score >= score_threshold
+
+        is_acceptable = meets_score_threshold
+
     all_attempts: list[CandidateAttempt] = []
     selected_tier_attempts: list[CandidateAttempt] = []
 
     for tier_index, (model, candidate_count) in enumerate(tiers):
         if tier_index:
             logger.info(
-                "[%s] No %s candidate on the prior model reached %.2f; trying %d parallel candidate(s) on %s",
+                "[%s] No acceptable %s candidate on the prior model (score threshold %.2f); "
+                "trying %d parallel candidate(s) on %s",
                 question_id,
                 phase,
                 score_threshold,
@@ -326,7 +339,7 @@ async def _run_model_candidate_tiers(
         all_attempts.extend(tier_attempts)
         if any(attempt.results is not None for attempt in tier_attempts):
             selected_tier_attempts = tier_attempts
-        if any(attempt.results is not None and attempt.score >= score_threshold for attempt in tier_attempts):
+        if any(is_acceptable(attempt) for attempt in tier_attempts):
             return all_attempts, selected_tier_attempts
 
     # If all candidates error, retain all attempts so _pick_best_attempt can
@@ -334,9 +347,19 @@ async def _run_model_candidate_tiers(
     return all_attempts, selected_tier_attempts or all_attempts
 
 
-def _pick_best_attempt(attempts: list[CandidateAttempt], *, question_id: str, phase: str) -> CandidateAttempt:
+def _pick_best_attempt(
+    attempts: list[CandidateAttempt],
+    *,
+    question_id: str,
+    phase: str,
+    is_preferred: Callable[[CandidateAttempt], bool] | None = None,
+) -> CandidateAttempt:
     valid_attempts = [attempt for attempt in attempts if attempt.results is not None]
     if valid_attempts:
+        if is_preferred is not None:
+            preferred_attempts = [attempt for attempt in valid_attempts if is_preferred(attempt)]
+            if preferred_attempts:
+                valid_attempts = preferred_attempts
         return max(valid_attempts, key=lambda attempt: attempt.score)
 
     error_blocks = [
@@ -495,6 +518,13 @@ async def _process_question(
     linking_attempts: list[CandidateAttempt] = []
     completion_attempts: list[CandidateAttempt] = []
 
+    def acceptable_completion(attempt: CandidateAttempt) -> bool:
+        return bool(
+            attempt.results is not None
+            and _has_bird_ex(attempt.results)
+            and not has_tool_call_without_reasoning(attempt.results)
+        )
+
     try:
         model_tiers = _model_candidate_tiers(config)
         logger.info("[%s] Running initial schema-linking candidate on %s", question_id, config.model)
@@ -537,6 +567,7 @@ async def _process_question(
             score_threshold=config.completion_score_threshold,
             question_id=question_id,
             phase="full-completion",
+            is_acceptable=acceptable_completion,
             run_candidate=lambda model, attempt_idx: _run_with_candidate_slot(
                 candidate_semaphore,
                 lambda model=model, attempt_idx=attempt_idx: _run_completion_candidate(
@@ -556,7 +587,10 @@ async def _process_question(
                 persist_results(attempt.results, env.synthesis_dir / "all", file_name_suffix="-" + uuid4().hex[:8])
 
         best_completion = _pick_best_attempt(
-            completion_selection_attempts, question_id=question_id, phase="full-completion"
+            completion_selection_attempts,
+            question_id=question_id,
+            phase="full-completion",
+            is_preferred=acceptable_completion,
         )
         assert best_completion.results is not None
 

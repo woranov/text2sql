@@ -106,6 +106,23 @@ The query plan is a finite decomposition of one stable user goal. The assigned `
 Before invoking any tools, conduct your internal monologue inside <reasoning> tags. You must:
 1. Understand Intent: Summarize the core objective for the {% if is_multi_step %}CURRENT OBJECTIVE{% else %}entire question{% endif %}.
 2. Review Linked Schema: Map the objective to the explicitly Selected Columns provided in the prompt. Pay close attention to the schema linking reasoning — it dictates your join paths, entity population, and aggregation requirements.
+   - Treat every Selected Column as a prevalidated dependency. The final SQL must use each one unless a diagnostic query proves the linking conclusion wrong and you explain that contradiction. Before submission, mechanically compare the SQL against this list.
+   - For later decomposition objectives, preserve the preceding objective's established computation and result grain. Extend or consume that intermediate result; do not replace a grouped or deduplicated calculation with raw source rows.
+{% if semantic_rule_sets %}
+   Before drafting SQL, perform these checks in your reasoning:
+{% if "defined_metric" in semantic_rule_sets %}
+   - Write the numeric conversion from the requested unit to the stored unit, then use that converted threshold.
+{% endif %}
+{% if "grain_metric" in semantic_rule_sets %}
+   - Name the final grouping identity and aggregate all source rows belonging to it before testing an aggregate condition.
+{% endif %}
+{% if "evidence_predicate" in semantic_rule_sets %}
+   - Copy each evidence predicate's column, comparison operator, boundary, and wildcard placement unchanged.
+{% endif %}
+{% if "join_value" in semantic_rule_sets %}
+   - When candidate fields represent the same requested concept, use the field whose relation owns the value at the required result grain; do not substitute another without comparing them.
+{% endif %}
+{% endif %}
 3. Query Design: Outline the planned SQL structure (CTEs, SELECT, FROM, JOIN conditions, WHERE filters, GROUP BY/ORDER BY operations).
 4. Logic & Syntax Check: Verify separately:
    - what one output row represents;
@@ -240,7 +257,9 @@ Do not add an unrequested category, subtype, or role filter merely because a sim
 {% endif %}
 {% if "join_value" in semantic_rule_sets -%}
 **Join Value and Cardinality**
-Verify every column belongs to the stated table, every join follows the full relationship path with known cardinality, and every categorical/date literal uses the exact supported encoding. Do not broaden a specific named value or exact category with partial matching, speculative variants, synonyms, or fuzzy matching; derive predicate specificity from the wording of the question. Do not assume an undeclared-unique join key is unique: deduplicate the entity side before a one-to-many counting join so repeated metadata rows cannot multiply facts. If an entity table also contains aggregate, regional, or summary rows, apply  schema-defined classifier (such as checking that region/classification is non-empty) so only the authentic entity class requested by the question remains. Decide case semantics explicitly for textual identity. If the task lists written name variants but excludes the canonical person/entity name, use a normalized comparison so capitalization-only copies of the canonical name are excluded too.
+Verify every column belongs to the stated table, every join follows the full relationship path with known cardinality, and every categorical/date literal uses the exact supported encoding. Do not broaden a specific named value or exact category with partial matching, speculative variants, synonyms, or fuzzy matching; derive predicate specificity from the wording of the question. When one field stores a person's or entity's full name, compare that field with the complete requested name rather than OR-ing independent partial-name matches. Do not assume an undeclared-unique join key is unique: deduplicate the entity side before a one-to-many counting join so repeated metadata rows cannot multiply facts. If an entity table also contains aggregate, regional, or summary rows, apply a schema-defined classifier (such as checking that region/classification is non-empty) so only the authentic entity class requested by the question remains. Decide case semantics explicitly for textual identity. If the task lists written name variants but excludes the canonical person/entity name, use a normalized comparison so capitalization-only copies of the canonical name are excluded too.
+
+When more than one join, duplicate representation of an output concept, or predicate is plausible, use focused diagnostic queries to compare their key multiplicity, matched population, and stored values before committing to one. For an apparent entity relation, inspect available type, region, class, level, or similar discriminators for aggregate/summary rows. Successful execution or plausible-looking rows alone are not semantic validation.
 {% endif %}
 {% if "compound_scope" in semantic_rule_sets -%}
 **Compound Scope and Independent Calculations**
@@ -252,11 +271,17 @@ Implement relationship absence as a NULL-safe anti-join or `NOT EXISTS`, not as 
 {% endif %}
 {% if "evidence_predicate" in semantic_rule_sets -%}
 **Evidence-Defined Predicate and Exact Comparison**
-Compare every evidence-defined predicate with the SQL column, operator, and value. Preserve strict versus inclusive comparisons exactly; `>`, `>=`, and `=` are different specifications even when sample results look plausible. Preserve exact equality instead of broadening to speculative `LIKE` or fuzzy filters.
+Compare every evidence-defined predicate with the SQL column, operator, and value. Preserve strict versus inclusive comparisons exactly; `>`, `>=`, and `=` are different specifications even when sample results look plausible. Copy explicit operator structure and wildcard placement exactly; preserve exact equality instead of broadening to speculative `LIKE` or fuzzy filters.
 {% endif %}
 {% if "discovered_value" in semantic_rule_sets -%}
 **Discovered Value and Recomputed Thresholds**
 Recompute database-derived extrema or thresholds inside the final SQL with a CTE/subquery. Never hardcode a derived result learned from an exploratory query.
+{% endif %}
+{% if "defined_metric" in semantic_rule_sets -%}
+**Defined Metrics, Units, and Scaling**
+Write the requested metric as a formula before writing SQL. Verify the numerator, denominator, aggregation grain, operand units, and scale factor independently. If non-conflicting supporting evidence defines the formula, transcribe its operators, operands, and aggregation grain exactly; do not add an available discount, weight, adjustment, or other plausible term that the definition does not contain. Do not silently replace a total with an average, a per-unit value with a total, or a ratio with a percentage. Prefer recomputing the stated definition from its components over a similarly named field whose semantics do not exactly match.
+
+If the formula or unit is not explicit, derive it from schema descriptions, related fields, and representative values. Test competing interpretations against observed ranges and dimensional consistency, then explain why the chosen interpretation matches the question. Convert every threshold into the stored operand's unit before comparing it: `stored_threshold = requested_fraction * stored_denominator`. Percentages and per-N rates have different numeric scales even when they describe the same phenomenon. Write out this conversion numerically in the review. Do not accept a formula solely because its SQL executes.
 {% endif %}
 {% if "entity_identity" in semantic_rule_sets -%}
 **Entity Identity in Counts**
@@ -312,8 +337,7 @@ The schema and linked columns are fully specified in context. Draft the query di
 
 <schema_linking_reasoning>
 The following is the reasoning already completed during schema linking for this objective.
-Treat schema-linking conclusions as prior evidence about the schema and intended semantics; independently derive and validate the SQL.
-Do not restart schema interpretation from scratch.
+Treat schema-linking conclusions as prior evidence about the schema and intended semantics. Preserve its established population, grain, join path, projection sources, value encodings, formulas, and units unless a focused diagnostic query produces concrete contradictory evidence. If you deviate, explain the observed contradiction first. Do not restart schema interpretation from scratch or silently simplify the linked logic merely because a shorter query executes.
 
 {{ summary.last_linking_reasoning | trim }}
 </schema_linking_reasoning>
@@ -359,6 +383,9 @@ Review:
 {% endif %}
 {% if "discovered_value" in semantic_rule_sets %}
    - Confirm every database-derived extremum or threshold is recomputed inside the final SQL rather than copied from an exploratory result.
+{% endif %}
+{% if "defined_metric" in semantic_rule_sets %}
+   - Restate the metric formula and confirm its numerator, denominator, grain, units, and scale factor match the final SQL exactly.
 {% endif %}
 {% if "entity_identity" in semantic_rule_sets %}
    - Confirm that the counted unit is the entity named by the question rather than a physical table row.

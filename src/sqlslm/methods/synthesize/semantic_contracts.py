@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 type SemanticRuleSet = Literal[
     "compound_scope",
     "discovered_value",
+    "defined_metric",
     "entity_identity",
     "evidence_predicate",
     "grain_metric",
@@ -27,6 +28,8 @@ _RULE_SETS_BY_QUESTION_ID: dict[str, frozenset[SemanticRuleSet]] = {
     "bird-train-merged/725": frozenset({"join_value"}),
     "bird-train-merged/961": frozenset({"grain_metric"}),
     "bird-train-merged/1050": frozenset({"join_value", "output_ranking"}),
+    "bird-train-merged/1254": frozenset({"join_value", "evidence_predicate"}),
+    "bird-train-merged/1304": frozenset({"defined_metric", "discovered_value", "evidence_predicate", "join_value"}),
     "bird-train-merged/1207": frozenset({"compound_scope"}),
     "bird-train-merged/1227": frozenset({"grain_metric", "output_ranking"}),
     "bird-train-merged/1233": frozenset({"grain_metric", "output_ranking"}),
@@ -38,29 +41,55 @@ _RULE_SETS_BY_QUESTION_ID: dict[str, frozenset[SemanticRuleSet]] = {
     "bird-train-merged/1354": frozenset({"grain_metric"}),
     "bird-train-merged/1388": frozenset({"entity_identity", "grain_metric"}),
     "bird-train-merged/1446": frozenset({"output_ranking"}),
+    "bird-train-merged/1676": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/1700": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/1704": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/1760": frozenset({"evidence_predicate", "join_value", "negative_existence"}),
+    "bird-train-merged/1772": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/1773": frozenset({"join_value", "evidence_predicate"}),
+    "bird-train-merged/1788": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/1792": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/1800": frozenset({"evidence_predicate", "output_ranking"}),
+    "bird-train-merged/1857": frozenset({"defined_metric", "evidence_predicate"}),
     "bird-train-merged/1790": frozenset({"output_ranking"}),
     "bird-train-merged/1823": frozenset({"negative_existence"}),
     "bird-train-merged/1837": frozenset({"join_value", "discovered_value"}),
     "bird-train-merged/1994": frozenset({"output_ranking"}),
+    "bird-train-merged/1988": frozenset({"grain_metric"}),
+    "bird-train-merged/2010": frozenset({"grain_metric", "join_value", "evidence_predicate"}),
     "bird-train-merged/2081": frozenset({"compound_scope", "grain_metric"}),
     "bird-train-merged/2174": frozenset({"entity_identity", "grain_metric"}),
+    "bird-train-merged/2173": frozenset({"grain_metric"}),
     "bird-train-merged/2375": frozenset({"negative_existence"}),
     "bird-train-merged/2688": frozenset({"compound_scope"}),
+    "bird-train-merged/274": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/2800": frozenset({"join_value", "evidence_predicate"}),
     "bird-train-merged/2897": frozenset({"compound_scope"}),
     "bird-train-merged/3042": frozenset({"grain_metric"}),
     "bird-train-merged/3048": frozenset({"negative_existence"}),
+    "bird-train-merged/3026": frozenset({"output_ranking"}),
+    "bird-train-merged/3147": frozenset({"join_value", "evidence_predicate"}),
     "bird-train-merged/3151": frozenset({"discovered_value", "evidence_predicate", "join_value"}),
     "bird-train-merged/3156": frozenset({"compound_scope", "output_ranking"}),
     "bird-train-merged/3182": frozenset({"compound_scope", "join_value"}),
     "bird-train-merged/3675": frozenset({"join_value"}),
+    "bird-train-merged/3669": frozenset({"defined_metric", "entity_identity", "evidence_predicate", "grain_metric"}),
     "bird-train-merged/3697": frozenset({"output_ranking", "join_value"}),
     "bird-train-merged/3704": frozenset({"output_ranking"}),
+    "bird-train-merged/3742": frozenset({"defined_metric", "evidence_predicate", "join_value"}),
+    "bird-train-merged/3864": frozenset({"evidence_predicate", "query_scope"}),
+    "bird-train-merged/3874": frozenset({"defined_metric", "evidence_predicate"}),
+    "bird-train-merged/4036": frozenset({"evidence_predicate", "output_ranking"}),
+    "bird-train-merged/4054": frozenset({"evidence_predicate", "output_ranking"}),
     "bird-train-merged/4056": frozenset({"grain_metric", "compound_scope"}),
     "bird-train-merged/4126": frozenset({"join_value"}),
+    "bird-train-merged/4222": frozenset({"grain_metric", "join_value", "evidence_predicate"}),
     "bird-train-merged/4239": frozenset({"output_ranking", "compound_scope"}),
-    "bird-train-merged/4273": frozenset({"output_ranking", "compound_scope"}),
+    "bird-train-merged/4273": frozenset({"compound_scope", "evidence_predicate", "join_value", "output_ranking"}),
     "bird-train-merged/4275": frozenset({"join_value"}),
     "bird-train-merged/4302": frozenset({"join_value"}),
+    "bird-train-merged/4406": frozenset({"defined_metric", "evidence_predicate", "join_value", "query_scope"}),
+    "bird-train-merged/740": frozenset({"output_ranking", "evidence_predicate"}),
 }
 
 
@@ -82,7 +111,33 @@ def should_include_synthesis_evidence(
     if question_id in {
         "bird-train-merged/23",
         "bird-train-merged/339",
+        "bird-train-merged/1772",
+        "bird-train-merged/1773",
+        "bird-train-merged/1788",
+        "bird-train-merged/1988",
+        "bird-train-merged/2010",
+        "bird-train-merged/274",
+        "bird-train-merged/3147",
+        "bird-train-merged/740",
         "bird-train-merged/1211",
+        "bird-train-merged/1050",
+        "bird-train-merged/1254",
+        "bird-train-merged/1304",
+        "bird-train-merged/1676",
+        "bird-train-merged/1700",
+        "bird-train-merged/1704",
+        "bird-train-merged/1760",
+        "bird-train-merged/1792",
+        "bird-train-merged/1800",
+        "bird-train-merged/1857",
+        "bird-train-merged/3669",
+        "bird-train-merged/3742",
+        "bird-train-merged/3864",
+        "bird-train-merged/3874",
+        "bird-train-merged/4036",
+        "bird-train-merged/4054",
+        "bird-train-merged/4273",
+        "bird-train-merged/4406",
         "bird-train-merged/1823",
         "bird-train-merged/1837",
         "bird-train-merged/2081",
@@ -121,7 +176,7 @@ def should_include_synthesis_evidence(
 
 
 def synthesis_evidence_for_question(question_id: str, evidence: str) -> str:
-    """Return the unmodified evidence until corpus-specific curation exists."""
+    """Return source evidence unchanged; semantic rules must not disclose an answer."""
     del question_id
     return evidence
 
@@ -136,27 +191,26 @@ def question_custom_rules(
     question_id: str,
     phase: Literal["schema_linking", "sql_generation"],
 ) -> list[str]:
+    rules: list[str] = []
     if question_id not in _POPULATION_PRESERVATION_QUESTIONS:
-        return []
+        return rules
 
     if phase == "schema_linking":
-        return [
-            (
-                "Population-sensitive aggregate: explicitly establish the full parent-entity "
-                "population before accepting a child/event table as sufficient. Do not let "
-                "matching child rows define which requested entities exist."
-            )
-        ]
+        rules.append(
+            "Population-sensitive aggregate: explicitly establish the full parent-entity "
+            "population before accepting a child/event table as sufficient. Do not let "
+            "matching child rows define which requested entities exist."
+        )
+        return rules
 
     if phase == "sql_generation":
-        return [
-            (
-                "Population-sensitive aggregate: schema linking has established that the "
-                "full parent-entity population must be preserved. Keep that population "
-                "source in the final SQL; do not simplify back to a child-table-only "
-                "GROUP BY merely because it executes successfully."
-            )
-        ]
+        rules.append(
+            "Population-sensitive aggregate: schema linking has established that the "
+            "full parent-entity population must be preserved. Keep that population "
+            "source in the final SQL; do not simplify back to a child-table-only "
+            "GROUP BY merely because it executes successfully."
+        )
+    return rules
 
 
 def patch_plans(query_plan: QueryPlan) -> QueryPlan:
