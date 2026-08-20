@@ -32,5 +32,7 @@ outputs/**/*.parquet
 synthesis/
 *qdrant/
 evals/**/*.parquet
+evals/
+/*.log
 
 .env
