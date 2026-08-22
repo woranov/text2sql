@@ -271,7 +271,7 @@ Implement relationship absence as a NULL-safe anti-join or `NOT EXISTS`, not as 
 {% endif %}
 {% if "evidence_predicate" in semantic_rule_sets -%}
 **Evidence-Defined Predicate and Exact Comparison**
-Compare every evidence-defined predicate with the SQL column, operator, and value. Preserve strict versus inclusive comparisons exactly; `>`, `>=`, and `=` are different specifications even when sample results look plausible. Copy explicit operator structure and wildcard placement exactly; preserve exact equality instead of broadening to speculative `LIKE` or fuzzy filters.
+Compare every evidence-defined predicate with the SQL column, operator, and value. Preserve strict versus inclusive comparisons exactly; `>`, `>=`, and `=` are different specifications even when sample results look plausible. Copy explicit operator structure and wildcard placement exactly; preserve exact equality instead of broadening to speculative `LIKE` or fuzzy filters. When a literal pattern is already supplied, reproduce that pattern literally: do not add, remove, or expand wildcards after inspecting nearby values.
 {% endif %}
 {% if "discovered_value" in semantic_rule_sets -%}
 **Discovered Value and Recomputed Thresholds**
