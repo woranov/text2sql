@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import functools
+import hashlib
+import json
+import math
 import os
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +23,119 @@ from sqlslm.methods.sft import (
 
 DEFAULT_MODEL = "qwen/Qwen3.5-9B"
 DEFAULT_MAX_LENGTH = 25_000
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_strings(values: list[str]) -> str:
+    digest = hashlib.sha256()
+    for value in values:
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _build_training_order_manifest(
+    *,
+    dataset_path: Path,
+    training_example_ids: list[str],
+    seed: int,
+    data_seed: int,
+    epochs: float,
+    batch_size: int,
+    gradient_accumulation_steps: int,
+    world_size: int,
+    final_answer_only_view: bool,
+) -> dict[str, Any]:
+    """Build a reproducible random order and retain enough metadata to audit it.
+
+    The explicit permutation avoids depending on Trainer/PyTorch RNG state for
+    post-hoc reconstruction. The seed still controls the randomness; the saved
+    permutation makes the exact sampled examples independently inspectable.
+    """
+    if not training_example_ids:
+        raise ValueError("The training dataset is empty.")
+    if epochs <= 0:
+        raise ValueError("--epochs must be positive.")
+
+    row_count = len(training_example_ids)
+    epoch_count = max(1, math.ceil(epochs))
+    orders: list[list[int]] = []
+    ordered_ids: list[list[str]] = []
+    for epoch in range(epoch_count):
+        indices = list(range(row_count))
+        random.Random(data_seed + epoch).shuffle(indices)
+        orders.append(indices)
+        ordered_ids.append([training_example_ids[index] for index in indices])
+
+    return {
+        "version": 1,
+        "dataset_path": str(dataset_path.resolve()),
+        "dataset_sha256": _sha256_file(dataset_path),
+        "training_example_ids_sha256": _sha256_strings(training_example_ids),
+        "row_count": row_count,
+        "seed": seed,
+        "data_seed": data_seed,
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "gradient_accumulation_steps": gradient_accumulation_steps,
+        "world_size": world_size,
+        "epoch_count": epoch_count,
+        "final_answer_only_view": final_answer_only_view,
+        "training_example_ids": training_example_ids,
+        "order_indices_by_epoch": orders,
+        "order_ids_by_epoch": ordered_ids,
+    }
+
+
+def _write_or_validate_training_order(
+    path: Path,
+    *,
+    expected: dict[str, Any],
+    resuming: bool = False,
+) -> dict[str, Any]:
+    """Create the order manifest once, or reject a mismatched resumed run."""
+    if path.exists():
+        actual = json.loads(path.read_text(encoding="utf-8"))
+        keys = (
+            "version",
+            "dataset_sha256",
+            "training_example_ids_sha256",
+            "row_count",
+            "seed",
+            "data_seed",
+            "epochs",
+            "batch_size",
+            "gradient_accumulation_steps",
+            "world_size",
+            "final_answer_only_view",
+            "training_example_ids",
+            "order_indices_by_epoch",
+            "order_ids_by_epoch",
+        )
+        mismatches = [key for key in keys if actual.get(key) != expected.get(key)]
+        if mismatches:
+            raise ValueError(
+                f"Existing training order does not match this run at {path}: {mismatches}. "
+                "Use a new output directory or restore the original dataset/config."
+            )
+        return actual
+
+    if resuming:
+        raise FileNotFoundError(
+            f"Cannot safely resume without the original training order manifest at {path}. "
+            "The checkpoint may have been trained with a different sampler order; start a new run "
+            "or restore training_order.json from that run."
+        )
+
+    path.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
+    return expected
 
 
 @dataclass
@@ -86,6 +204,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Trainer checkpoint directory to resume, for example OUTPUT_DIR/checkpoint-150.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--data-seed",
+        type=int,
+        default=None,
+        help="Seed for the reproducible example sampler; defaults to --seed.",
+    )
     parser.add_argument("--report-to", choices=("none", "wandb"), default="none")
     parser.add_argument("--run-name", default=None, help="Optional run name used by the configured metrics reporter.")
     parser.add_argument(
@@ -99,6 +223,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Relative loss weight for native tool-call spans inside intermediate assistant messages.",
+    )
+    parser.add_argument(
+        "--failed-tool-call-loss-weight",
+        type=float,
+        default=0.25,
+        help="Relative loss weight for a tool-call span whose immediate tool response is an explicit error.",
     )
     parser.add_argument(
         "--final-reasoning-loss-weight",
@@ -116,7 +246,19 @@ def _build_parser() -> argparse.ArgumentParser:
         "--sql-loss-weight",
         type=float,
         default=6.0,
-        help="Relative loss weight for every fenced SQL block in assistant reasoning and the terminal answer.",
+        help="Shared fallback weight for fenced SQL blocks when intermediate/terminal SQL weights are omitted.",
+    )
+    parser.add_argument(
+        "--intermediate-sql-loss-weight",
+        type=float,
+        default=None,
+        help="Relative loss weight for fenced SQL blocks in non-terminal assistant messages.",
+    )
+    parser.add_argument(
+        "--terminal-sql-loss-weight",
+        type=float,
+        default=None,
+        help="Relative loss weight for the fenced SQL block in the terminal assistant message.",
     )
     parser.add_argument(
         "--add-final-answer-only-view",
@@ -157,6 +299,8 @@ def main() -> None:
         raise RuntimeError("Run this entry point in the Runpod image with the pinned SFT dependencies.") from exc
 
     args = _build_parser().parse_args()
+    if args.data_seed is None:
+        args.data_seed = args.seed
     if not args.dataset.is_file():
         raise FileNotFoundError(args.dataset)
     if args.save_steps <= 0:
@@ -166,12 +310,17 @@ def main() -> None:
     if args.terminal_answer_loss_weight is not None:
         args.final_reasoning_loss_weight = args.terminal_answer_loss_weight
         args.sql_loss_weight = args.terminal_answer_loss_weight
+        args.intermediate_sql_loss_weight = args.terminal_answer_loss_weight
+        args.terminal_sql_loss_weight = args.terminal_answer_loss_weight
     loss_weight_config = SftLossWeights(
         intermediate_reasoning=args.intermediate_reasoning_loss_weight,
         tool_call=args.tool_call_loss_weight,
+        failed_tool_call=args.failed_tool_call_loss_weight,
         final_reasoning=args.final_reasoning_loss_weight,
         format=args.format_loss_weight,
         sql=args.sql_loss_weight,
+        intermediate_sql=args.intermediate_sql_loss_weight,
+        terminal_sql=args.terminal_sql_loss_weight,
     )
     loss_weight_config.validate()
     if args.resume_from_checkpoint is not None and not args.resume_from_checkpoint.is_dir():
@@ -230,6 +379,9 @@ def main() -> None:
         remove_columns=source_dataset.column_names,
         desc="Rendering trajectories and building assistant-only labels",
     )
+    source_example_ids = [str(question_id) for question_id in source_dataset["question_id"]]
+    dataset = dataset.add_column("training_example_id", source_example_ids)
+    training_example_ids = list(source_example_ids)
     if args.add_final_answer_only_view:
         final_answer_dataset = source_dataset.map(
             functools.partial(
@@ -240,7 +392,32 @@ def main() -> None:
             remove_columns=source_dataset.column_names,
             desc="Building final-answer-only training views",
         )
-        dataset = concatenate_datasets((dataset, final_answer_dataset)).shuffle(seed=args.seed)
+        final_answer_ids = [f"{question_id}::final-answer-only" for question_id in source_example_ids]
+        final_answer_dataset = final_answer_dataset.add_column("training_example_id", final_answer_ids)
+        dataset = concatenate_datasets((dataset, final_answer_dataset))
+        training_example_ids.extend(final_answer_ids)
+
+    order_manifest = _build_training_order_manifest(
+        dataset_path=args.dataset,
+        training_example_ids=training_example_ids,
+        seed=args.seed,
+        data_seed=args.data_seed,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        world_size=int(os.environ.get("WORLD_SIZE", "1")),
+        final_answer_only_view=args.add_final_answer_only_view,
+    )
+    order_manifest_path = args.output_dir / "training_order.json"
+    order_manifest = _write_or_validate_training_order(
+        order_manifest_path,
+        expected=order_manifest,
+        resuming=args.resume_from_checkpoint is not None,
+    )
+    print(
+        f"Saved reproducible training order: {order_manifest_path} "
+        f"({order_manifest['row_count']} rows, {order_manifest['epoch_count']} epoch order(s))"
+    )
 
     quantization_config = BitsAndBytesConfig(
         load_in_4bit=True,
@@ -285,7 +462,7 @@ def main() -> None:
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         seed=args.seed,
-        data_seed=args.seed,
+        data_seed=args.data_seed,
         report_to=args.report_to,
         run_name=args.run_name,
         # ``loss_weights`` is consumed by TokenWeightedSFTTrainer.compute_loss,
@@ -297,6 +474,39 @@ def main() -> None:
 
     class TokenWeightedSFTTrainer(SFTTrainer):
         """Apply per-token loss weights while retaining the full agent trajectory context."""
+
+        def __init__(self, *trainer_args, training_orders: list[list[int]], **trainer_kwargs):
+            self._training_orders = training_orders
+            super().__init__(*trainer_args, **trainer_kwargs)
+
+        def _get_train_sampler(self, train_dataset=None):
+            import torch
+
+            dataset = train_dataset if train_dataset is not None else self.train_dataset
+            if dataset is None:
+                return None
+
+            training_orders = self._training_orders
+
+            class ReconstructableRandomSampler(torch.utils.data.Sampler[int]):
+                def __init__(self, data_source, orders):
+                    self.data_source = data_source
+                    self.orders = orders
+                    self.epoch = 0
+
+                def __iter__(self):
+                    if self.epoch >= len(self.orders):
+                        raise RuntimeError("Training requested more epochs than were recorded in training_order.json.")
+                    order = self.orders[self.epoch]
+                    self.epoch += 1
+                    if len(order) != len(self.data_source):
+                        raise RuntimeError("Training order length no longer matches the training dataset.")
+                    yield from order
+
+                def __len__(self):
+                    return len(self.data_source)
+
+            return ReconstructableRandomSampler(dataset, training_orders)
 
         def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):  # pyright: ignore[reportIncompatibleMethodOverride]
             import torch.nn.functional as F
@@ -335,10 +545,8 @@ def main() -> None:
         train_dataset=dataset,
         processing_class=tokenizer,
         peft_config=lora_config,
-        data_collator=AssistantOnlyCollator(
-            tokenizer,
-            include_loss_weights=not loss_weight_config.is_uniform,
-        ),
+        data_collator=AssistantOnlyCollator(tokenizer, include_loss_weights=True),
+        training_orders=order_manifest["order_indices_by_epoch"],
     )
     trainer.train(
         resume_from_checkpoint=str(args.resume_from_checkpoint) if args.resume_from_checkpoint is not None else None

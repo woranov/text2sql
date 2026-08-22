@@ -15,20 +15,32 @@ IGNORE_INDEX = -100
 class SftLossWeights:
     intermediate_reasoning: float = 1.0
     tool_call: float = 1.0
+    failed_tool_call: float = 0.25
     final_reasoning: float = 1.0
     format: float = 1.0
     sql: float = 1.0
+    intermediate_sql: float | None = None
+    terminal_sql: float | None = None
+
+    def resolved_sql_weight(self, *, terminal: bool) -> float:
+        """Return the SQL weight, supporting a shared legacy/default value."""
+        override = self.terminal_sql if terminal else self.intermediate_sql
+        return self.sql if override is None else override
 
     def validate(self) -> None:
         for name, value in (
             ("intermediate_reasoning", self.intermediate_reasoning),
             ("tool_call", self.tool_call),
+            ("failed_tool_call", self.failed_tool_call),
             ("final_reasoning", self.final_reasoning),
             ("format", self.format),
             ("sql", self.sql),
+            ("intermediate_sql", self.resolved_sql_weight(terminal=False)),
+            ("terminal_sql", self.resolved_sql_weight(terminal=True)),
         ):
-            if value <= 0:
-                raise ValueError(f"{name} loss weight must be positive, got {value}.")
+            if value < 0 or (name != "failed_tool_call" and value == 0):
+                requirement = "non-negative" if name == "failed_tool_call" else "positive"
+                raise ValueError(f"{name} loss weight must be {requirement}, got {value}.")
 
     @property
     def is_uniform(self) -> bool:
@@ -37,9 +49,12 @@ class SftLossWeights:
             for value in (
                 self.intermediate_reasoning,
                 self.tool_call,
+                self.failed_tool_call,
                 self.final_reasoning,
                 self.format,
                 self.sql,
+                self.resolved_sql_weight(terminal=False),
+                self.resolved_sql_weight(terminal=True),
             )
         )
 
@@ -227,6 +242,55 @@ def _tool_call_token_spans(
     return spans
 
 
+def _tool_response_is_error(message: Mapping[str, Any]) -> bool:
+    """Recognize explicit tool failures without matching arbitrary result text.
+
+    Tool results are plain strings in the assembled corpus.  Successful results
+    can contain words such as ``error`` as database values, so only the
+    structured error prefix (or an explicit error field) is treated as a
+    failure.
+    """
+    if message.get("is_error") is True or message.get("error"):
+        return True
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    return content.lstrip().startswith(("Error:", "Exception:", "Traceback (most recent call last):"))
+
+
+def _tool_call_error_flags(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    assistant_source_index: int,
+    expected_tool_calls: int,
+) -> list[bool]:
+    """Return whether each assistant tool call has an explicit failed response."""
+    assistant = messages[assistant_source_index]
+    tool_calls = cast(Sequence[Mapping[str, Any]], assistant.get("tool_calls") or ())
+    if len(tool_calls) != expected_tool_calls:
+        raise ValueError("Expected tool-call metadata to match rendered tool-call spans.")
+
+    responses: list[Mapping[str, Any]] = []
+    cursor = assistant_source_index + 1
+    while cursor < len(messages) and messages[cursor].get("role") == "tool":
+        responses.append(messages[cursor])
+        cursor += 1
+
+    by_id = {
+        str(response.get("tool_call_id")): response
+        for response in responses
+        if response.get("tool_call_id") is not None
+    }
+    flags: list[bool] = []
+    for call_index, call in enumerate(tool_calls):
+        call_id = call.get("id")
+        response = by_id.get(str(call_id)) if call_id is not None else None
+        if response is None and call_index < len(responses):
+            response = responses[call_index]
+        flags.append(response is not None and _tool_response_is_error(response))
+    return flags
+
+
 FORMAT_MARKERS = (
     "<reasoning>",
     "</reasoning>",
@@ -306,7 +370,8 @@ def assistant_loss_weights(
 ) -> list[float]:
     """Assign separate weights to reasoning, tool decisions, and final SQL."""
     weights.validate()
-    assistant_messages = [message for message in messages if message.get("role") == "assistant"]
+    assistant_source_indices = [index for index, message in enumerate(messages) if message.get("role") == "assistant"]
+    assistant_messages = [messages[index] for index in assistant_source_indices]
     if len(assistant_messages) != len(assistant_spans):
         raise ValueError(
             f"Rendered conversation has {len(assistant_spans)} assistant spans, but source has "
@@ -314,7 +379,9 @@ def assistant_loss_weights(
         )
 
     token_weights = [0.0] * len(labels)
-    for message_index, (message, (span_start, span_end)) in enumerate(zip(assistant_messages, assistant_spans)):
+    for message_index, (source_index, message, (span_start, span_end)) in enumerate(
+        zip(assistant_source_indices, assistant_messages, assistant_spans)
+    ):
         default_weight = (
             weights.final_reasoning if message_index == len(assistant_messages) - 1 else weights.intermediate_reasoning
         )
@@ -333,10 +400,16 @@ def assistant_loss_weights(
                 f"Rendered assistant message contains {len(tool_call_spans)} tool-call spans, but source has "
                 f"{expected_tool_calls} tool calls."
             )
-        for tool_start, tool_end in tool_call_spans:
+        failed_tool_calls = _tool_call_error_flags(
+            messages,
+            assistant_source_index=source_index,
+            expected_tool_calls=expected_tool_calls,
+        )
+        for tool_index, (tool_start, tool_end) in enumerate(tool_call_spans):
+            tool_weight = weights.failed_tool_call if failed_tool_calls[tool_index] else weights.tool_call
             for token_index in range(tool_start, tool_end):
                 if labels[token_index] != IGNORE_INDEX:
-                    token_weights[token_index] = weights.tool_call
+                    token_weights[token_index] = tool_weight
 
         content = cast(str, message.get("content") or "")
         for sql_start, sql_end in _sql_token_spans(
@@ -345,9 +418,10 @@ def assistant_loss_weights(
             assistant_span=(span_start, span_end),
             content=content,
         ):
+            sql_weight = weights.resolved_sql_weight(terminal=message_index == len(assistant_messages) - 1)
             for token_index in range(sql_start, sql_end):
                 if labels[token_index] != IGNORE_INDEX:
-                    token_weights[token_index] = weights.sql
+                    token_weights[token_index] = sql_weight
 
         for format_start, format_end in _format_token_spans(
             tokenizer,
