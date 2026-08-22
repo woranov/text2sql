@@ -144,10 +144,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
     elif config.system_prompt_preset == "sft":
         system_prompt = SFT_SYSTEM_PROMPT
     elif config.system_prompt_preset == "comprehensive":
-        system_prompt = render_comprehensive_eval_system_prompt(
-            tools=condition.tools,
-            include_evidence=config.include_evidence,
-        )
+        system_prompt = render_comprehensive_eval_system_prompt(tools=condition.tools)
     else:
         raise ValueError(f"Unknown system prompt preset: {config.system_prompt_preset}")
 
