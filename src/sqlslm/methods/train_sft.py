@@ -189,6 +189,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=3e-5)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    parser.add_argument(
+        "--lora-rank",
+        type=int,
+        default=16,
+        help="LoRA adapter rank. The default preserves the existing training setup.",
+    )
+    parser.add_argument(
+        "--lora-alpha",
+        type=float,
+        default=None,
+        help="LoRA alpha. Defaults to 2 * --lora-rank, preserving the current alpha/rank ratio.",
+    )
     parser.add_argument("--save-strategy", choices=("epoch", "steps"), default="steps")
     parser.add_argument(
         "--save-steps",
@@ -301,6 +313,11 @@ def main() -> None:
     args = _build_parser().parse_args()
     if args.data_seed is None:
         args.data_seed = args.seed
+    if args.lora_rank <= 0:
+        raise ValueError("--lora-rank must be positive.")
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else 2 * args.lora_rank
+    if lora_alpha <= 0:
+        raise ValueError("--lora-alpha must be positive.")
     if not args.dataset.is_file():
         raise FileNotFoundError(args.dataset)
     if args.save_steps <= 0:
@@ -438,8 +455,8 @@ def main() -> None:
 
     lora_config = LoraConfig(
         task_type="CAUSAL_LM",
-        r=16,
-        lora_alpha=32,
+        r=args.lora_rank,
+        lora_alpha=lora_alpha,
         lora_dropout=0.05,
         bias="none",
         target_modules=QWEN3_5_LANGUAGE_LORA_TARGETS,
