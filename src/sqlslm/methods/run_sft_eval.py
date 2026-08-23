@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
 import logging
 from dataclasses import dataclass
@@ -71,6 +72,7 @@ class SftEvaluationConfig:
     writer_chunk_size: int = 64
     max_generation_time: float = 300.0
     num_candidates: int = 1
+    sampling_seed: int | None = None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -109,6 +111,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--writer-chunk-size", type=int, default=64)
     parser.add_argument("--max-generation-time", type=float, default=300.0)
+    parser.add_argument(
+        "--sampling-seed",
+        type=int,
+        default=None,
+        help="Per-request vLLM sampling seed. Omit for nondeterministic sampling.",
+    )
     parser.add_argument(
         "--num-candidates",
         type=int,
@@ -152,7 +160,14 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
     # installed by the GPU image rather than as a base project dependency.
     from vllm.engine.arg_utils import AsyncEngineArgs
 
-    from sqlslm.methods.vllm import FullExperimentConfig, InferenceArgs
+    from sqlslm.methods.vllm import (
+        QWEN3_5_NON_THINKING_REASONING_PARAMS,
+        FullExperimentConfig,
+        InferenceArgs,
+    )
+
+    sampling_params = copy.copy(QWEN3_5_NON_THINKING_REASONING_PARAMS)
+    sampling_params.seed = config.sampling_seed
 
     engine_args = AsyncEngineArgs(
         model=config.model,
@@ -183,6 +198,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         inference_args=InferenceArgs(
             model=config.model,
             engine_args=engine_args,
+            sampling_params=sampling_params,
             max_generation_time=config.max_generation_time,
             max_concurrent_entries=config.max_concurrent_entries,
             system_prompt=system_prompt,
@@ -229,6 +245,7 @@ def main() -> None:
         writer_chunk_size=args.writer_chunk_size,
         max_generation_time=args.max_generation_time,
         num_candidates=args.num_candidates,
+        sampling_seed=args.sampling_seed,
     )
     asyncio.run(run_sft_evaluation(config))
 
