@@ -73,6 +73,7 @@ class SftEvaluationConfig:
     max_generation_time: float = 300.0
     num_candidates: int = 1
     sampling_seed: int | None = None
+    sql_tool_timeout_sec: float | None = 60.0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -111,6 +112,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--writer-chunk-size", type=int, default=64)
     parser.add_argument("--max-generation-time", type=float, default=300.0)
+    sql_tool_timeout = parser.add_mutually_exclusive_group()
+    sql_tool_timeout.add_argument(
+        "--sql-tool-timeout",
+        "--sql-tool-timeout-sec",
+        dest="sql_tool_timeout_sec",
+        type=float,
+        default=60.0,
+        help="Per-call run_sql execution timeout in seconds (default: %(default)s).",
+    )
+    sql_tool_timeout.add_argument(
+        "--no-sql-tool-timeout",
+        dest="sql_tool_timeout_sec",
+        action="store_const",
+        const=None,
+        help="Disable the inference-time run_sql execution timeout.",
+    )
     parser.add_argument(
         "--sampling-seed",
         type=int,
@@ -194,6 +211,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
             include_evidence=config.include_evidence,
             max_turns=config.max_turns,
             model=config.model,
+            sql_tool_timeout_sec=config.sql_tool_timeout_sec,
         ),
         inference_args=InferenceArgs(
             model=config.model,
@@ -246,6 +264,7 @@ def main() -> None:
         max_generation_time=args.max_generation_time,
         num_candidates=args.num_candidates,
         sampling_seed=args.sampling_seed,
+        sql_tool_timeout_sec=args.sql_tool_timeout_sec,
     )
     asyncio.run(run_sft_evaluation(config))
 

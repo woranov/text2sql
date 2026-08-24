@@ -18,6 +18,13 @@ if TYPE_CHECKING:
     from sqlslm.retrieval import ColumnPayload
 
 
+class _UseConfiguredSqlTimeout:
+    pass
+
+
+_USE_CONFIGURED_SQL_TIMEOUT = _UseConfiguredSqlTimeout()
+
+
 class DbPool:
     def __init__(self, max_connections: int, db_path: str):
         self.max_connections = max_connections
@@ -99,13 +106,19 @@ class CrossDbPool:
 
 
 class DbEnvironment:
-    def __init__(self, *dataset_db_infos: DatabaseInfos, max_workers: int = 32):
+    def __init__(
+        self,
+        *dataset_db_infos: DatabaseInfos,
+        max_workers: int = 32,
+        sql_tool_timeout_sec: float | None = 60.0,
+    ):
         self.cross_db_pool = CrossDbPool()
         self.db_infos = {
             db_id: db_info for db_infos in dataset_db_infos for db_id, db_info in db_infos.databases.items()
         }
         self.db_id_to_collection = {db_id: db_infos for db_infos in dataset_db_infos for db_id in db_infos.databases}
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="DbEnvWorker")
+        self.sql_tool_timeout_sec = sql_tool_timeout_sec
 
     def get_db_info(self, db_id: str) -> DbInfo:
         return self.db_infos[db_id]
@@ -125,12 +138,24 @@ class DbEnvironment:
         finally:
             self.cross_db_pool.release(str(db_path), conn)
 
-    def execute_query(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
+    def execute_query(
+        self,
+        db_id: str,
+        query: str,
+        timeout_sec: float | None | _UseConfiguredSqlTimeout = _USE_CONFIGURED_SQL_TIMEOUT,
+    ) -> list[tuple[Any, ...]]:
+        if timeout_sec is _USE_CONFIGURED_SQL_TIMEOUT:
+            timeout_sec = self.sql_tool_timeout_sec
         with self.get_connection(db_id) as conn:
             cursor = conn.cursor()
-            return execute_with_timeout(cursor, conn, query, timeout_sec=timeout_sec)
+            return execute_with_timeout(cursor, conn, query, timeout_sec=cast(float | None, timeout_sec))
 
-    async def execute_query_async(self, db_id: str, query: str, timeout_sec: float = 60.0) -> list[tuple[Any, ...]]:
+    async def execute_query_async(
+        self,
+        db_id: str,
+        query: str,
+        timeout_sec: float | None | _UseConfiguredSqlTimeout = _USE_CONFIGURED_SQL_TIMEOUT,
+    ) -> list[tuple[Any, ...]]:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.executor, self.execute_query, db_id, query, timeout_sec)
 

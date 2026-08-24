@@ -72,6 +72,7 @@ class ConfigArgs:
     include_evidence: bool = True
     max_turns: int = 10
     model: str = DEFAULT_LLM_MODEL
+    sql_tool_timeout_sec: float | None = 60.0
 
 
 @dataclass(kw_only=True)
@@ -97,7 +98,7 @@ class Config:
         if not dbs:
             raise ValueError("At least one database must be enabled for the database environment.")
 
-        db_env = DbEnvironment(*dbs)
+        db_env = DbEnvironment(*dbs, sql_tool_timeout_sec=args.sql_tool_timeout_sec)
         search_env = SemanticSearchEnvironment(*dbs) if args.enable_search_env else None
 
         tool_names = args.tools
