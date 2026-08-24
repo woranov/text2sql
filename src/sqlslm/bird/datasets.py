@@ -141,6 +141,18 @@ BIRD_TRAIN_POLISHED_DEV_200 = BirdDataset(
     annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.dev-200.jsonl",
 )
 
+BIRD_TRAIN_POLISHED_DEV_500 = BirdDataset(
+    name="bird-train-polished-dev-500",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.dev-500.jsonl",
+)
+
+BIRD_TRAIN_POLISHED_DEV_500_ADDITIONS = BirdDataset(
+    name="bird-train-polished-dev-500-additions",
+    databases=BIRD_DB_TRAIN,
+    annotations_path=BIRD_REFINED_DIR / "bird-train-merged-polished.dev-500-additions.jsonl",
+)
+
 
 database_map_user: dict[str, BirdDatabases] = {
     "train": BIRD_DB_TRAIN,
@@ -166,6 +178,8 @@ dataset_map_user = {
     "train-custom-split-train": BIRD_TRAIN_POLISHED_AUDITED_TRAIN_SPLIT,
     "train-custom-split-dev": BIRD_TRAIN_POLISHED_DEV_SPLIT,
     "train-custom-split-dev-200": BIRD_TRAIN_POLISHED_DEV_200,
+    "train-custom-split-dev-500": BIRD_TRAIN_POLISHED_DEV_500,
+    "train-custom-split-dev-500-additions": BIRD_TRAIN_POLISHED_DEV_500_ADDITIONS,
     "dev-20240627": BIRD_DEV_ORIGINAL,
     "dev-20251106": BIRD_DEV_NEW,
 }
