@@ -16,7 +16,7 @@ from langchain_core.messages import convert_to_openai_messages
 from sqlslm import models
 from sqlslm.bird import datasets, db_metadata, paths
 from sqlslm.methods.db_schema import get_basic_schema_info, get_detailed_schema_info
-from sqlslm.methods.sft import IGNORE_INDEX, SFT_SYSTEM_PROMPT, tokenize_sft_example
+from sqlslm.methods.sft import IGNORE_INDEX, render_sft_system_prompt, tokenize_sft_example
 from sqlslm.methods.tools import AgentToolkit, GetColumnInfoTool, RunSQLTool, SearchTool
 
 from .schemas import StepResults
@@ -501,8 +501,9 @@ def _load_accepted_question_ids(manifest_path: Path) -> set[str]:
     return accepted_ids
 
 
-def _prepend_system_prompt(messages: list[dict[str, Any]]) -> None:
-    messages.insert(0, {"role": "system", "content": SFT_SYSTEM_PROMPT})
+def _prepend_system_prompt(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]]) -> None:
+    tool_names = [tool["function"]["name"] for tool in tools]
+    messages.insert(0, {"role": "system", "content": render_sft_system_prompt(tools=tool_names)})
 
 
 def _normalize_tool_call_arguments(messages: list[dict[str, Any]]) -> None:
@@ -579,7 +580,6 @@ def _assemble_rows(
             question_id=question_id,
         )
         _remove_redundant_final_sql_block(messages, final_sql=results.step_results[-1].sql_trace.final_sql)
-        _prepend_system_prompt(messages)
         _normalize_tool_call_arguments(messages)
         cleanup_counts["redundant_tool_pairs_removed"] += _remove_redundant_tool_pairs(messages)
         cleanup_counts["repeated_reasoning_paragraphs_removed"] += _remove_repeated_reasoning_paragraphs(messages)
@@ -593,6 +593,7 @@ def _assemble_rows(
                 enable_schema_tools=feature_flags[0], enable_run_sql=feature_flags[1]
             )
         tools = tool_schemas_by_config[feature_flags]
+        _prepend_system_prompt(messages, tools=tools)
 
         tokenized = tokenize_sft_example(tokenizer, messages=messages, tools=tools)
         rows.append(

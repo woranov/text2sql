@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,12 @@ from typing import Any
 from sqlslm.methods.sft import (
     IGNORE_INDEX,
     QWEN3_5_LANGUAGE_LORA_TARGETS,
-    SFT_SYSTEM_PROMPT,
     SftLossWeights,
     assert_no_truncation,
     render_comprehensive_eval_system_prompt,
+    render_sft_system_prompt,
     tokenize_sft_example,
+    tool_response_is_error,
 )
 
 DEFAULT_MODEL = "qwen/Qwen3.5-9B"
@@ -52,6 +54,9 @@ def _build_training_order_manifest(
     gradient_accumulation_steps: int,
     world_size: int,
     final_answer_only_view: bool,
+    system_prompt_preset: str = "original",
+    first_tool_action_view_fraction: float = 0.0,
+    first_tool_action_view_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a reproducible random order and retain enough metadata to audit it.
 
@@ -74,8 +79,9 @@ def _build_training_order_manifest(
         orders.append(indices)
         ordered_ids.append([training_example_ids[index] for index in indices])
 
-    return {
-        "version": 1,
+    extended_config = system_prompt_preset != "original" or first_tool_action_view_fraction > 0
+    manifest = {
+        "version": 2 if extended_config else 1,
         "dataset_path": str(dataset_path.resolve()),
         "dataset_sha256": _sha256_file(dataset_path),
         "training_example_ids_sha256": _sha256_strings(training_example_ids),
@@ -92,6 +98,15 @@ def _build_training_order_manifest(
         "order_indices_by_epoch": orders,
         "order_ids_by_epoch": ordered_ids,
     }
+    if extended_config:
+        manifest.update(
+            {
+                "system_prompt_preset": system_prompt_preset,
+                "first_tool_action_view_fraction": first_tool_action_view_fraction,
+                "first_tool_action_view_ids": first_tool_action_view_ids or [],
+            }
+        )
+    return manifest
 
 
 def _write_or_validate_training_order(
@@ -119,6 +134,12 @@ def _write_or_validate_training_order(
             "order_indices_by_epoch",
             "order_ids_by_epoch",
         )
+        if expected.get("version", 1) >= 2:
+            keys += (
+                "system_prompt_preset",
+                "first_tool_action_view_fraction",
+                "first_tool_action_view_ids",
+            )
         mismatches = [key for key in keys if actual.get(key) != expected.get(key)]
         if mismatches:
             raise ValueError(
@@ -179,6 +200,57 @@ class AssistantOnlyCollator:
         return batch
 
 
+def _select_first_tool_action_views(
+    rows: Iterable[dict[str, Any]],
+    *,
+    fraction: float,
+    data_seed: int,
+) -> tuple[list[int], list[str], int]:
+    """Select a stable exact-size subset whose first action is a non-failed tool call."""
+    eligible: list[tuple[str, int, str]] = []
+    for source_index, row in enumerate(rows):
+        question_id = str(row["question_id"])
+        first_assistant_index = next(
+            (index for index, message in enumerate(row["messages"]) if message.get("role") == "assistant"),
+            None,
+        )
+        first_assistant = row["messages"][first_assistant_index] if first_assistant_index is not None else None
+        if first_assistant is None or not first_assistant.get("tool_calls"):
+            continue
+
+        first_responses: list[dict[str, Any]] = []
+        response_index = first_assistant_index + 1
+        while response_index < len(row["messages"]) and row["messages"][response_index].get("role") == "tool":
+            first_responses.append(row["messages"][response_index])
+            response_index += 1
+        if any(tool_response_is_error(response) for response in first_responses):
+            continue
+
+        selection_key = hashlib.sha256(f"{data_seed}:{question_id}".encode()).hexdigest()
+        eligible.append((selection_key, source_index, question_id))
+
+    selected_count = min(len(eligible), math.ceil(len(eligible) * fraction))
+    selected = sorted(eligible)[:selected_count]
+    return (
+        [source_index for _, source_index, _ in selected],
+        [question_id for _, _, question_id in selected],
+        len(eligible),
+    )
+
+
+def _truncate_after_first_tool_action(row: dict[str, Any]) -> dict[str, Any]:
+    messages = row["messages"]
+    first_assistant_index = next(index for index, message in enumerate(messages) if message.get("role") == "assistant")
+    first_assistant = messages[first_assistant_index]
+    if not first_assistant.get("tool_calls"):
+        raise ValueError(f"Selected {row['question_id']} without a first tool action.")
+    return {
+        **row,
+        "messages": messages[: first_assistant_index + 1],
+        "first_tool_action_view": True,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="QLoRA SFT for one assembled Qwen3.5 trajectory corpus.")
     parser.add_argument("dataset", type=Path, help="Assembled fine_tuning_traces.jsonl.")
@@ -237,6 +309,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Relative loss weight for native tool-call spans inside intermediate assistant messages.",
     )
     parser.add_argument(
+        "--tool-format-loss-weight",
+        type=float,
+        default=None,
+        help=(
+            "Relative loss weight for native <tool_call>, <function>, and <parameter> delimiter tokens. "
+            "Defaults to --tool-call-loss-weight."
+        ),
+    )
+    parser.add_argument(
         "--failed-tool-call-loss-weight",
         type=float,
         default=0.25,
@@ -282,12 +363,28 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--system-prompt-preset",
+        choices=("original", "sft", "comprehensive"),
+        default="original",
+        help="System prompt used for every full-trajectory training row.",
+    )
+    parser.add_argument(
+        "--first-tool-action-view-fraction",
+        type=float,
+        default=0.0,
+        help=(
+            "Deterministic fraction of eligible trajectories to duplicate only through their first native "
+            "tool call. The truncated view retains the real system/user context and complete first action."
+        ),
+    )
+    parser.add_argument(
         "--final-answer-view-system-prompt-preset",
         choices=("original", "sft", "comprehensive"),
         default="original",
         help=(
             "System prompt used by the final-answer-only view. 'original' preserves the trajectory prompt; "
-            "'sft' replaces it with SFT_SYSTEM_PROMPT; 'comprehensive' uses the evaluation-style comprehensive prompt."
+            "'sft' renders the concise tool-aware SFT prompt; 'comprehensive' uses the evaluation-style "
+            "comprehensive prompt."
         ),
     )
     parser.add_argument(
@@ -313,6 +410,8 @@ def main() -> None:
     args = _build_parser().parse_args()
     if args.data_seed is None:
         args.data_seed = args.seed
+    if not 0.0 <= args.first_tool_action_view_fraction <= 1.0:
+        raise ValueError("--first-tool-action-view-fraction must be between 0 and 1 inclusive.")
     if args.lora_rank <= 0:
         raise ValueError("--lora-rank must be positive.")
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else 2 * args.lora_rank
@@ -332,6 +431,7 @@ def main() -> None:
     loss_weight_config = SftLossWeights(
         intermediate_reasoning=args.intermediate_reasoning_loss_weight,
         tool_call=args.tool_call_loss_weight,
+        tool_format=args.tool_format_loss_weight,
         failed_tool_call=args.failed_tool_call_loss_weight,
         final_reasoning=args.final_reasoning_loss_weight,
         format=args.format_loss_weight,
@@ -366,7 +466,8 @@ def main() -> None:
             if not messages or messages[0].get("role") != "system":
                 raise ValueError(f"Expected {row['question_id']} to begin with a system message.")
             if system_prompt_preset == "sft":
-                messages[0]["content"] = SFT_SYSTEM_PROMPT
+                tool_names = [tool["function"]["name"] for tool in row["tools"]]
+                messages[0]["content"] = render_sft_system_prompt(tools=tool_names)
             elif system_prompt_preset == "comprehensive":
                 tool_names = [tool["function"]["name"] for tool in row["tools"]]
                 messages[0]["content"] = render_comprehensive_eval_system_prompt(tools=tool_names)
@@ -379,6 +480,12 @@ def main() -> None:
             tools=row["tools"],
             loss_weight_config=loss_weight_config,
             supervise_only_final=supervise_only_final,
+            require_final_answer=not row.get("first_tool_action_view", False),
+            example_loss_weight=(
+                1.0
+                if row.get("first_tool_action_view", False) or not args.use_example_loss_weights
+                else EXAMPLE_WEIGHTS.get(str(row["question_id"]), row.get("example_loss_weight", 1.0))
+            ),
         )
         assert_no_truncation(
             token_count=len(tokenized["input_ids"]),
@@ -391,7 +498,7 @@ def main() -> None:
         functools.partial(
             prepare_row,
             supervise_only_final=False,
-            system_prompt_preset="original",
+            system_prompt_preset=args.system_prompt_preset,
         ),
         remove_columns=source_dataset.column_names,
         desc="Rendering trajectories and building assistant-only labels",
@@ -399,6 +506,35 @@ def main() -> None:
     source_example_ids = [str(question_id) for question_id in source_dataset["question_id"]]
     dataset = dataset.add_column("training_example_id", source_example_ids)
     training_example_ids = list(source_example_ids)
+    first_tool_action_view_ids: list[str] = []
+    if args.first_tool_action_view_fraction > 0:
+        selected_indices, first_tool_action_view_ids, eligible_count = _select_first_tool_action_views(
+            source_dataset,
+            fraction=args.first_tool_action_view_fraction,
+            data_seed=args.data_seed,
+        )
+        first_action_source = source_dataset.select(selected_indices)
+        first_action_source = first_action_source.map(
+            _truncate_after_first_tool_action,
+            desc="Truncating deterministic first-tool-action views",
+        )
+        first_action_dataset = first_action_source.map(
+            functools.partial(
+                prepare_row,
+                supervise_only_final=False,
+                system_prompt_preset=args.system_prompt_preset,
+            ),
+            remove_columns=first_action_source.column_names,
+            desc="Building first-tool-action training views",
+        )
+        first_action_training_ids = [f"{question_id}::first-tool-action" for question_id in first_tool_action_view_ids]
+        first_action_dataset = first_action_dataset.add_column("training_example_id", first_action_training_ids)
+        dataset = concatenate_datasets((dataset, first_action_dataset))
+        training_example_ids.extend(first_action_training_ids)
+        print(
+            f"Added {len(first_action_training_ids)} first-tool-action views from "
+            f"{eligible_count} eligible trajectories."
+        )
     if args.add_final_answer_only_view:
         final_answer_dataset = source_dataset.map(
             functools.partial(
@@ -424,6 +560,9 @@ def main() -> None:
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         world_size=int(os.environ.get("WORLD_SIZE", "1")),
         final_answer_only_view=args.add_final_answer_only_view,
+        system_prompt_preset=args.system_prompt_preset,
+        first_tool_action_view_fraction=args.first_tool_action_view_fraction,
+        first_tool_action_view_ids=first_tool_action_view_ids,
     )
     order_manifest_path = args.output_dir / "training_order.json"
     order_manifest = _write_or_validate_training_order(

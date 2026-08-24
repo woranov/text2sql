@@ -18,6 +18,7 @@ class SftLossWeights:
     failed_tool_call: float = 0.25
     final_reasoning: float = 1.0
     format: float = 1.0
+    tool_format: float | None = None
     sql: float = 1.0
     intermediate_sql: float | None = None
     terminal_sql: float | None = None
@@ -27,6 +28,10 @@ class SftLossWeights:
         override = self.terminal_sql if terminal else self.intermediate_sql
         return self.sql if override is None else override
 
+    def resolved_tool_format_weight(self) -> float:
+        """Return the native tool-structure weight without changing old defaults."""
+        return self.tool_call if self.tool_format is None else self.tool_format
+
     def validate(self) -> None:
         for name, value in (
             ("intermediate_reasoning", self.intermediate_reasoning),
@@ -34,6 +39,7 @@ class SftLossWeights:
             ("failed_tool_call", self.failed_tool_call),
             ("final_reasoning", self.final_reasoning),
             ("format", self.format),
+            ("tool_format", self.resolved_tool_format_weight()),
             ("sql", self.sql),
             ("intermediate_sql", self.resolved_sql_weight(terminal=False)),
             ("terminal_sql", self.resolved_sql_weight(terminal=True)),
@@ -52,6 +58,7 @@ class SftLossWeights:
                 self.failed_tool_call,
                 self.final_reasoning,
                 self.format,
+                self.resolved_tool_format_weight(),
                 self.sql,
                 self.resolved_sql_weight(terminal=False),
                 self.resolved_sql_weight(terminal=True),
@@ -60,10 +67,16 @@ class SftLossWeights:
 
 
 _SQL_BLOCK = re.compile(r"```sql\s*\n.*?```", flags=re.IGNORECASE | re.DOTALL)
-SFT_SYSTEM_PROMPT = """\
+# ruff: disable[E501]
+SFT_SYSTEM_TEMPLATE = SandboxedEnvironment(undefined=StrictUndefined).from_string(
+    """\
 You are an expert data engineer and SQL specialist. Given a database schema and a natural-language question, produce a correct, executable SQL query that answers the question.
 
-Carefully reason about the schema, joins, filters, aggregation, and SQL semantics before finalizing your answer. Use any available tools when they are helpful for understanding the schema or validating the query.
+Carefully reason about the schema, joins, filters, aggregation, and SQL semantics before finalizing your answer.{% if tools %}
+
+At each assistant turn, choose exactly one action mode:
+* If more information or validation is needed, write `<reasoning>...</reasoning>` and then make the needed call or calls through the native tool interface. Do not include `<answer>` on that turn, do not write tool-call markup as text, and do not repeat a tool call without a new reason.
+* When the complete SQL is ready, return the final answer below and do not call a tool on that turn.{% endif %}
 
 Your final SQL must:
 * use only schema elements that exist in the provided database;
@@ -81,7 +94,19 @@ Your final answer must use exactly this format:
 -- final SQL query
 ```
 </answer>
-"""  # noqa: E501
+"""
+)
+
+
+def render_sft_system_prompt(*, tools: Sequence[str]) -> str:
+    """Render the concise SFT prompt for the capabilities available in a condition."""
+    return SFT_SYSTEM_TEMPLATE.render(tools=tuple(tools))
+
+
+# Compatibility for callers that need a static no-tools prompt. Tool-enabled
+# callers must use ``render_sft_system_prompt`` so the action protocol is present.
+SFT_SYSTEM_PROMPT = render_sft_system_prompt(tools=())
+# ruff: enable[E501]
 
 # ruff: disable[E501]
 COMPREHENSIVE_EVAL_SYSTEM_TEMPLATE = SandboxedEnvironment(undefined=StrictUndefined).from_string(
@@ -242,7 +267,7 @@ def _tool_call_token_spans(
     return spans
 
 
-def _tool_response_is_error(message: Mapping[str, Any]) -> bool:
+def tool_response_is_error(message: Mapping[str, Any]) -> bool:
     """Recognize explicit tool failures without matching arbitrary result text.
 
     Tool results are plain strings in the assembled corpus.  Successful results
@@ -287,7 +312,7 @@ def _tool_call_error_flags(
         response = by_id.get(str(call_id)) if call_id is not None else None
         if response is None and call_index < len(responses):
             response = responses[call_index]
-        flags.append(response is not None and _tool_response_is_error(response))
+        flags.append(response is not None and tool_response_is_error(response))
     return flags
 
 
@@ -323,6 +348,40 @@ def _format_token_spans(
             spans.append((start, end))
             cursor = end
 
+    return spans
+
+
+def _tool_format_token_spans(
+    tokenizer: Any,
+    input_ids: Sequence[int],
+    *,
+    assistant_span: tuple[int, int],
+    message: Mapping[str, Any],
+) -> list[tuple[int, int]]:
+    """Locate the native Qwen tool delimiters rendered from structured calls."""
+    tool_calls = cast(Sequence[Mapping[str, Any]], message.get("tool_calls") or ())
+    if not tool_calls:
+        return []
+
+    markers = {"<tool_call>", "</tool_call>", "</function>", "</parameter>"}
+    for tool_call in tool_calls:
+        function = cast(Mapping[str, Any], tool_call.get("function") or {})
+        name = function.get("name")
+        if isinstance(name, str):
+            markers.add(f"<function={name}>")
+        arguments = function.get("arguments")
+        if isinstance(arguments, Mapping):
+            markers.update(f"<parameter={key}>" for key in arguments)
+
+    span_start, span_end = assistant_span
+    spans: list[tuple[int, int]] = []
+    for marker in markers:
+        marker_ids = _encoded_ids(tokenizer, marker)
+        cursor = span_start
+        while (start := _find_token_subsequence(input_ids, marker_ids, start=cursor, end=span_end)) is not None:
+            end = start + len(marker_ids)
+            spans.append((start, end))
+            cursor = end
     return spans
 
 
@@ -367,6 +426,7 @@ def assistant_loss_weights(
     *,
     messages: Sequence[Mapping[str, Any]],
     weights: SftLossWeights,
+    require_final_answer: bool = True,
 ) -> list[float]:
     """Assign separate weights to reasoning, tool decisions, and final SQL."""
     weights.validate()
@@ -382,9 +442,8 @@ def assistant_loss_weights(
     for message_index, (source_index, message, (span_start, span_end)) in enumerate(
         zip(assistant_source_indices, assistant_messages, assistant_spans)
     ):
-        default_weight = (
-            weights.final_reasoning if message_index == len(assistant_messages) - 1 else weights.intermediate_reasoning
-        )
+        is_terminal_answer = require_final_answer and message_index == len(assistant_messages) - 1
+        default_weight = weights.final_reasoning if is_terminal_answer else weights.intermediate_reasoning
         for token_index in range(span_start, span_end):
             if labels[token_index] != IGNORE_INDEX:
                 token_weights[token_index] = default_weight
@@ -418,7 +477,7 @@ def assistant_loss_weights(
             assistant_span=(span_start, span_end),
             content=content,
         ):
-            sql_weight = weights.resolved_sql_weight(terminal=message_index == len(assistant_messages) - 1)
+            sql_weight = weights.resolved_sql_weight(terminal=is_terminal_answer)
             for token_index in range(sql_start, sql_end):
                 if labels[token_index] != IGNORE_INDEX:
                     token_weights[token_index] = sql_weight
@@ -432,17 +491,30 @@ def assistant_loss_weights(
                 if labels[token_index] != IGNORE_INDEX:
                     token_weights[token_index] = weights.format
 
+        for format_start, format_end in _tool_format_token_spans(
+            tokenizer,
+            input_ids,
+            assistant_span=(span_start, span_end),
+            message=message,
+        ):
+            for token_index in range(format_start, format_end):
+                if labels[token_index] != IGNORE_INDEX:
+                    token_weights[token_index] = weights.resolved_tool_format_weight()
+
         if message_index == len(assistant_messages) - 1:
             terminal_token_index = span_end - 1
             if labels[terminal_token_index] != IGNORE_INDEX:
                 token_weights[terminal_token_index] = weights.format
 
-    final_message = assistant_messages[-1]
-    final_content = cast(str, final_message.get("content") or "")
-    final_answer_content = final_content.rsplit("<answer>", maxsplit=1)[-1]
-    final_answer_sql_blocks = len(_SQL_BLOCK.findall(final_answer_content))
-    if final_answer_sql_blocks != 1:
-        raise ValueError(f"Expected exactly one final ```sql block inside <answer>, found {final_answer_sql_blocks}.")
+    if require_final_answer:
+        final_message = assistant_messages[-1]
+        final_content = cast(str, final_message.get("content") or "")
+        final_answer_content = final_content.rsplit("<answer>", maxsplit=1)[-1]
+        final_answer_sql_blocks = len(_SQL_BLOCK.findall(final_answer_content))
+        if final_answer_sql_blocks != 1:
+            raise ValueError(
+                f"Expected exactly one final ```sql block inside <answer>, found {final_answer_sql_blocks}."
+            )
 
     return token_weights
 
@@ -454,6 +526,7 @@ def tokenize_sft_example(
     tools: list[dict[str, Any]],
     loss_weight_config: SftLossWeights | None = None,
     supervise_only_final: bool = False,
+    require_final_answer: bool = True,
     terminal_assistant_loss_weight: float | None = None,
 ) -> dict[str, list[int] | list[float]]:
     """Render one trajectory and create explicit assistant-only SFT labels."""
@@ -488,6 +561,7 @@ def tokenize_sft_example(
         assistant_spans,
         messages=messages,
         weights=loss_weight_config,
+        require_final_answer=require_final_answer,
     )
 
     expected_messages = 1 if supervise_only_final else sum(message.get("role") == "assistant" for message in messages)

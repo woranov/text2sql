@@ -14,7 +14,7 @@ from vllm.config.lora import MaxLoRARanks
 from sqlslm import models
 from sqlslm.bird import datasets
 from sqlslm.methods.config import ConfigArgs
-from sqlslm.methods.sft import SFT_SYSTEM_PROMPT, render_comprehensive_eval_system_prompt
+from sqlslm.methods.sft import render_comprehensive_eval_system_prompt, render_sft_system_prompt
 
 if TYPE_CHECKING:
     from sqlslm.methods.vllm import FullExperimentConfigWithDataset
@@ -150,7 +150,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
     if config.system_prompt is not None:
         system_prompt = config.system_prompt
     elif config.system_prompt_preset == "sft":
-        system_prompt = SFT_SYSTEM_PROMPT
+        system_prompt = render_sft_system_prompt(tools=condition.tools)
     elif config.system_prompt_preset == "comprehensive":
         system_prompt = render_comprehensive_eval_system_prompt(tools=condition.tools)
     else:
