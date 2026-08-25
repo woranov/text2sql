@@ -132,7 +132,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--sampling-seed",
         type=int,
         default=None,
-        help="Per-request vLLM sampling seed. Omit for nondeterministic sampling.",
+        help=(
+            "Base vLLM sampling seed. Each question, candidate, and agent turn "
+            "derives a distinct deterministic request seed. Omit for "
+            "nondeterministic sampling."
+        ),
     )
     parser.add_argument(
         "--num-candidates",

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hashlib
 import logging
 import signal
 import threading
@@ -39,6 +40,43 @@ else:
     AsyncEngineArgsT = Any | None
 
 logger = logging.getLogger(__name__)
+
+
+def derive_request_sampling_seed(
+    base_seed: int,
+    *,
+    question_id: str,
+    candidate_id: int,
+    agent_turn: int,
+) -> int:
+    """Derive a stable per-request seed without reusing one RNG stream each turn."""
+    digest = hashlib.sha256()
+    for value in (base_seed, question_id, candidate_id, agent_turn):
+        digest.update(str(value).encode("utf-8"))
+        digest.update(b"\0")
+    return int.from_bytes(digest.digest()[:4], byteorder="big", signed=False)
+
+
+def sampling_params_for_request(
+    sampling_params: SamplingParams,
+    *,
+    question_id: str,
+    candidate_id: int,
+    agent_turn: int,
+) -> SamplingParams:
+    """Clone seeded parameters and specialize the seed for one agent turn."""
+    if sampling_params.seed is None:
+        return sampling_params
+
+    request_sampling_params = sampling_params.clone()
+    request_sampling_params.seed = derive_request_sampling_seed(
+        sampling_params.seed,
+        question_id=question_id,
+        candidate_id=candidate_id,
+        agent_turn=agent_turn,
+    )
+    return request_sampling_params
+
 
 dataset_schema = pa.schema(
     [
@@ -461,13 +499,19 @@ async def process_entry(
         )
 
         request_id = f"{question_id}_c{candidate_id}_t{agent_turns}_{uuid.uuid4().hex[:4]}"
+        request_sampling_params = sampling_params_for_request(
+            sampling_params,
+            question_id=question_id,
+            candidate_id=candidate_id,
+            agent_turn=agent_turns,
+        )
 
         try:
             final_output = None
             async with asyncio.timeout(max_generation_time):
                 async for request_output in engine.generate(
                     prompt_str,
-                    sampling_params,
+                    request_sampling_params,
                     request_id,
                     lora_request=lora_request,
                 ):
