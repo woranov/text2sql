@@ -114,7 +114,7 @@ def is_sql_parseable(sql: str) -> tuple[bool, str | None]:
     try:
         sqlglot.parse_one(sql, dialect="sqlite")
         return True, None
-    except sqlglot.errors.SqlglotError as e:
+    except (sqlglot.errors.SqlglotError, RecursionError) as e:
         logger.warning(f"SQL parsing failed for: {sql}\nError: {e}")
         return False, str(e)
 
