@@ -71,6 +71,7 @@ class SftEvaluationConfig:
     gpu_memory_utilization: float = 0.9
     writer_chunk_size: int = 64
     max_generation_time: float = 300.0
+    candidate_start: int = 0
     num_candidates: int = 1
     sampling_seed: int | None = None
     sql_tool_timeout_sec: float | None = 60.0
@@ -139,10 +140,16 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--candidate-start",
+        type=int,
+        default=0,
+        help="First candidate ID to generate (default: 0).",
+    )
+    parser.add_argument(
         "--num-candidates",
         type=int,
         default=1,
-        help="Independent complete agent trajectories to generate per question.",
+        help="Number of consecutive candidate IDs to generate per question.",
     )
     return parser
 
@@ -161,6 +168,8 @@ def _adapter_rank(adapter: Path) -> MaxLoRARanks:
 def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWithDataset:
     """Build a vLLM experiment with the dataset attached, without running it."""
     adapter = config.adapter.resolve() if config.adapter is not None else None
+    if config.candidate_start < 0:
+        raise ValueError("candidate_start must be non-negative")
     if config.num_candidates < 1:
         raise ValueError("num_candidates must be positive")
     rank = _adapter_rank(adapter) if adapter is not None else None
@@ -229,6 +238,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         ),
         writer_chunk_size=config.writer_chunk_size,
         dataset_name=config.dataset.name,
+        candidate_start=config.candidate_start,
         num_candidates=config.num_candidates,
     )
     examples = models.InferenceExample.load_all(config.dataset.annotations_path)
@@ -266,6 +276,7 @@ def main() -> None:
         gpu_memory_utilization=args.gpu_memory_utilization,
         writer_chunk_size=args.writer_chunk_size,
         max_generation_time=args.max_generation_time,
+        candidate_start=args.candidate_start,
         num_candidates=args.num_candidates,
         sampling_seed=args.sampling_seed,
         sql_tool_timeout_sec=args.sql_tool_timeout_sec,

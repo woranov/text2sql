@@ -252,6 +252,7 @@ class FullExperimentConfig(BaseModel):
     inference_args: InferenceArgs
     writer_chunk_size: int
     dataset_name: str
+    candidate_start: int = Field(default=0, ge=0)
     num_candidates: int = Field(default=1, ge=1)
     status: str = "pending"
     progress: Progress = Field(default_factory=Progress)
@@ -270,6 +271,7 @@ class FullExperimentConfig(BaseModel):
             config_args=self.config_args,
             inference_args=self.inference_args,
             dataset_name=self.dataset_name,
+            candidate_start=self.candidate_start,
             num_candidates=self.num_candidates,
             status=self.status,
             progress=self.progress,
@@ -391,7 +393,10 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
     tasks = [
         asyncio.create_task(bounded_process(entry, candidate_id))
         for entry in dataset
-        for candidate_id in range(experiment_config.num_candidates)
+        for candidate_id in range(
+            experiment_config.candidate_start,
+            experiment_config.candidate_start + experiment_config.num_candidates,
+        )
     ]
     try:
         await asyncio.gather(*tasks)
