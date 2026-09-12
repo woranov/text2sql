@@ -304,7 +304,9 @@ def evaluate_trajectories(
         raise ValueError(f"Trajectories contain unexpected question IDs: {unexpected_ids[:5]}.")
 
     expected_keys = {
-        (question_id, candidate_id) for question_id in ground_truths for candidate_id in range(config.num_candidates)
+        (question_id, candidate_id)
+        for question_id in ground_truths
+        for candidate_id in range(config.candidate_start, config.candidate_start + config.num_candidates)
     }
     out = [
         failed_evaluation(
