@@ -68,7 +68,29 @@ class TrajectoryEval(TypedDict):
     valid_answer_format: bool
     valid_sql: bool
     sql_error: str | None
+    output_hash_ex: str | None
     failure_reason: FailureReason
+    correct_answer: bool
+
+
+class MajorityVoteEval(TypedDict):
+    """Per-question result of self-consistency voting over candidate trajectories."""
+
+    source: str
+    question_id: str
+    difficulty: eval.Difficulty
+    candidate_limit: int
+    candidate_count: int
+    valid_candidate_count: int
+    abstained_candidate_count: int
+    vote_key: str | None
+    vote_key_type: Literal["result_hash_ex", "none"]
+    vote_count: int
+    vote_share: float
+    strict_majority: bool
+    tie: bool
+    selection: Literal["result_hash_mode", "tie_break_lowest_candidate", "no_valid_result"]
+    winner_candidate_ids: list[int]
     correct_answer: bool
 
 
@@ -140,6 +162,7 @@ def eval_trajectory(
         valid_answer_format=False,
         valid_sql=False,
         sql_error=None,
+        output_hash_ex=None,
         failure_reason=None,
         correct_answer=False,
     )
@@ -181,6 +204,7 @@ def eval_trajectory(
             cursor = conn.cursor()
             query_result = execute_with_timeout(cursor, conn, answer_sql, timeout_sec=sql_timeout_sec)
             output_hash = query_output_hash_bird_ex(query_result)
+            result["output_hash_ex"] = output_hash
             result["correct_answer"] = output_hash == ground_truth["output_hash_ex"]
         finally:
             db_pool.release(db_path, conn)
@@ -283,6 +307,7 @@ def failed_evaluation(
         valid_answer_format=False,
         valid_sql=False,
         sql_error=None,
+        output_hash_ex=None,
         failure_reason=reason,
         correct_answer=False,
     )
@@ -355,6 +380,25 @@ def evaluate_trajectories(
 
 
 def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty, dict[str, int | float]]:
+    """Summarize the first candidate for each question.
+
+    Multi-candidate runs are still represented in ``trajectory_evaluation``
+    one row per candidate, but the historical top-level accuracy metrics are
+    intentionally single-candidate metrics.  Candidate ``0`` is the first
+    deterministic output; if a legacy input has no candidate ``0``, its first
+    available candidate is used.
+    """
+    grouped: dict[str, list[TrajectoryEval]] = {}
+    for entry in out:
+        grouped.setdefault(entry["question_id"], []).append(entry)
+    primary = [
+        next(
+            (entry for entry in sorted(entries, key=lambda entry: entry["candidate_id"]) if entry["candidate_id"] == 0),
+            sorted(entries, key=lambda entry: entry["candidate_id"])[0],
+        )
+        for entries in grouped.values()
+    ]
+
     summary_stats = cast(
         MutableMapping[StatsDifficulty, MutableMapping[str, int | float]],
         {"all": Counter[str]()}
@@ -377,7 +421,7 @@ def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty
             "correct_answer": int(entry["correct_answer"]),
         }
 
-    for entry in out:
+    for entry in primary:
         entry_stats = stats_for_entry(entry)
         summary_stats[entry["difficulty"]].update(entry_stats)
         summary_stats["all"].update(entry_stats)
@@ -406,6 +450,182 @@ def summarize_evaluations(out: Sequence[TrajectoryEval]) -> dict[StatsDifficulty
     return result
 
 
+def majority_vote_evaluations(
+    out: Sequence[TrajectoryEval],
+    *,
+    ground_truths: dict[str, eval.GroundTruthResult],
+    candidate_limit: int | None = None,
+) -> list[MajorityVoteEval]:
+    """Choose one answer per question from multiple candidate trajectories.
+
+    Voting is deliberately performed on BIRD's lenient execution-result hash
+    (``output_hash_ex``), so equivalent SQL with different formatting or
+    ordering receives the same vote.  Candidates with no valid, successfully
+    executed answer abstain: invalid formats, unparseable SQL, trajectory
+    errors, and SQL execution errors never become a vote key.  If no candidate
+    has a result the question is recorded as an abstention.  Ties are resolved
+    deterministically by the lowest candidate id and are marked as such in the
+    output; this keeps a single selected answer without hiding the ambiguity.
+    """
+    if candidate_limit is not None and candidate_limit < 1:
+        raise ValueError("candidate_limit must be positive or None.")
+    if candidate_limit is None:
+        candidate_limit = max((entry["candidate_id"] for entry in out), default=-1) + 1
+
+    grouped: dict[str, list[TrajectoryEval]] = {}
+    for entry in out:
+        if entry["candidate_id"] < candidate_limit:
+            grouped.setdefault(entry["question_id"], []).append(entry)
+
+    votes: list[MajorityVoteEval] = []
+    for question_id in sorted(grouped):
+        entries = sorted(grouped[question_id], key=lambda entry: entry["candidate_id"])
+        ground_truth = ground_truths.get(question_id)
+        if ground_truth is None:
+            raise ValueError(f"No ground truth found for question_id={question_id!r}.")
+
+        by_result: dict[str, list[TrajectoryEval]] = {}
+        for entry in entries:
+            # ``get`` keeps this helper usable with evaluation JSONL written
+            # before output hashes were added; those legacy rows abstain.
+            result_hash = entry.get("output_hash_ex")
+            if result_hash is not None:
+                by_result.setdefault(result_hash, []).append(entry)
+
+        valid_count = sum(len(candidates) for candidates in by_result.values())
+        abstained_count = len(entries) - valid_count
+        if not by_result:
+            votes.append(
+                MajorityVoteEval(
+                    source=entries[0]["source"],
+                    question_id=question_id,
+                    difficulty=entries[0]["difficulty"],
+                    candidate_limit=candidate_limit,
+                    candidate_count=len(entries),
+                    valid_candidate_count=0,
+                    abstained_candidate_count=abstained_count,
+                    vote_key=None,
+                    vote_key_type="none",
+                    vote_count=0,
+                    vote_share=0.0,
+                    strict_majority=False,
+                    tie=False,
+                    selection="no_valid_result",
+                    winner_candidate_ids=[],
+                    correct_answer=False,
+                )
+            )
+            continue
+
+        highest_count = max(len(candidates) for candidates in by_result.values())
+        tied_keys = [key for key, candidates in by_result.items() if len(candidates) == highest_count]
+        # Candidate ids are stable across vLLM output chunks and independent of
+        # Parquet ordering, making the tie-break reproducible.
+        selected_key = min(tied_keys, key=lambda key: min(e["candidate_id"] for e in by_result[key]))
+        winner_entries = by_result[selected_key]
+        votes.append(
+            MajorityVoteEval(
+                source=entries[0]["source"],
+                question_id=question_id,
+                difficulty=entries[0]["difficulty"],
+                candidate_limit=candidate_limit,
+                candidate_count=len(entries),
+                valid_candidate_count=valid_count,
+                abstained_candidate_count=abstained_count,
+                vote_key=selected_key,
+                vote_key_type="result_hash_ex",
+                vote_count=highest_count,
+                vote_share=highest_count / valid_count,
+                strict_majority=highest_count * 2 > valid_count,
+                tie=len(tied_keys) > 1,
+                selection="tie_break_lowest_candidate" if len(tied_keys) > 1 else "result_hash_mode",
+                winner_candidate_ids=[entry["candidate_id"] for entry in winner_entries],
+                correct_answer=selected_key == ground_truth["output_hash_ex"],
+            )
+        )
+
+    return votes
+
+
+def summarize_majority_votes(votes: Sequence[MajorityVoteEval]) -> dict[str, dict[str, int | float]]:
+    """Summarize per-question majority-vote outcomes by difficulty and overall."""
+    summary: dict[str, Counter[str]] = {
+        difficulty: Counter() for difficulty in ("simple", "moderate", "challenging", "all")
+    }
+
+    def stats_for_vote(vote: MajorityVoteEval) -> dict[str, int | float]:
+        return {
+            "count": 1,
+            "candidate_count": vote["candidate_count"],
+            "valid_candidate_count": vote["valid_candidate_count"],
+            "abstained_candidate_count": vote["abstained_candidate_count"],
+            "valid_vote": int(vote["valid_candidate_count"] > 0),
+            "strict_majority": int(vote["strict_majority"]),
+            "tie": int(vote["tie"]),
+            "correct_answer": int(vote["correct_answer"]),
+        }
+
+    for vote in votes:
+        stats = stats_for_vote(vote)
+        summary[vote["difficulty"]].update(stats)
+        summary["all"].update(stats)
+
+    result: dict[str, dict[str, int | float]] = {}
+    ratio_stats = ("valid_vote", "strict_majority", "tie", "correct_answer")
+    for difficulty in ("simple", "moderate", "challenging", "all"):
+        totals = dict(summary[difficulty])
+        totals.setdefault("count", 0)
+        count = int(totals["count"])
+        for stat in ratio_stats:
+            totals.setdefault(stat, 0)
+            totals[f"{stat}_ratio"] = totals[stat] / count if count else 0.0
+        result[difficulty] = totals
+    return result
+
+
+def build_evaluation_summary(
+    out: Sequence[TrajectoryEval],
+    *,
+    ground_truths: dict[str, eval.GroundTruthResult],
+    num_candidates: int,
+) -> tuple[dict[str, object], dict[int, list[MajorityVoteEval]]]:
+    """Build the public summary and per-question votes for a scored run.
+
+    The four top-level difficulty groups retain the ordinary single-candidate
+    metrics.  When enough candidates exist, their ``with_self_consistency``
+    object contains the 3-, 5-, and 7-candidate vote summaries; unavailable
+    sizes are represented by ``null``.
+    """
+    primary_summary = summarize_evaluations(out)
+    majority_votes_by_k = {
+        candidate_limit: majority_vote_evaluations(
+            out,
+            ground_truths=ground_truths,
+            candidate_limit=candidate_limit,
+        )
+        for candidate_limit in (3, 5, 7)
+        if candidate_limit <= num_candidates
+    }
+    majority_summaries_by_k = {
+        candidate_limit: summarize_majority_votes(votes) for candidate_limit, votes in majority_votes_by_k.items()
+    }
+    summary_stats: dict[str, object] = {
+        difficulty: {
+            **stats,
+            "with_self_consistency": {
+                str(candidate_limit): (
+                    majority_summaries_by_k[candidate_limit][difficulty]
+                    if candidate_limit in majority_summaries_by_k
+                    else None
+                )
+                for candidate_limit in (3, 5, 7)
+            },
+        }
+        for difficulty, stats in primary_summary.items()
+    }
+    return summary_stats, majority_votes_by_k
+
+
 def evaluate_experiment(
     output_dir: Path,
     *,
@@ -416,8 +636,10 @@ def evaluate_experiment(
     sql_timeout_sec: float | None = 60.0,
     output_path: Path | None = None,
     summary_path: Path | None = None,
+    majority_output_path: Path | None = None,
     write_outputs: bool = True,
-) -> dict[StatsDifficulty, dict[str, int | float]]:
+    only_predicted_question_ids: bool = False,
+) -> dict[str, object]:
     """Evaluate a saved vLLM experiment.
 
     ``dataset`` can override the dataset recorded in ``config.json``. This is
@@ -440,18 +662,29 @@ def evaluate_experiment(
         sql_timeout_sec=sql_timeout_sec,
     )
 
-    summary_stats = summarize_evaluations(out)
+    summary_stats, majority_votes_by_k = build_evaluation_summary(
+        out,
+        ground_truths=ground_truths,
+        num_candidates=config.num_candidates,
+    )
     if write_outputs:
         output_path = output_path or output_dir / "trajectory_evaluation.jsonl"
         summary_path = summary_path or output_dir / "trajectory_evaluation_summary.json"
+        majority_output_path = majority_output_path or output_dir / "majority_vote_evaluation.jsonl"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8") as f:
             for entry in out:
                 f.write(json.dumps(entry) + "\n")
+        majority_output_path.parent.mkdir(parents=True, exist_ok=True)
+        with majority_output_path.open("w", encoding="utf-8") as f:
+            for candidate_limit in (3, 5, 7):
+                for vote in majority_votes_by_k.get(candidate_limit, ()):
+                    f.write(json.dumps(vote) + "\n")
         summary_path.parent.mkdir(parents=True, exist_ok=True)
         with summary_path.open("w", encoding="utf-8") as f:
             json.dump(summary_stats, f, indent=2)
         logger.info("Results written to: %s", output_path)
+        logger.info("Majority-vote results written to: %s", majority_output_path)
         logger.info("Summary stats written to: %s", summary_path)
     return summary_stats
 
@@ -482,6 +715,11 @@ def main():
     parser.add_argument("--output-path", type=Path, help="JSONL result path; defaults inside output_dir.")
     parser.add_argument("--summary-path", type=Path, help="Summary JSON path; defaults inside output_dir.")
     parser.add_argument(
+        "--majority-output-path",
+        type=Path,
+        help="Per-question majority-vote JSONL path; defaults inside output_dir.",
+    )
+    parser.add_argument(
         "--no-write",
         action="store_true",
         help="Evaluate and print the summary without writing result files.",
@@ -497,6 +735,7 @@ def main():
         sql_timeout_sec=args.sql_timeout,
         output_path=args.output_path,
         summary_path=args.summary_path,
+        majority_output_path=args.majority_output_path,
         write_outputs=not args.no_write,
     )
     if args.no_write:

@@ -167,7 +167,9 @@ database_map: dict[BirdDatabaseName, BirdDatabases] = {
 dataset_map_user = {
     "train": BIRD_TRAIN_FILTERED,
     "train-verified": BIRD_TRAIN_REVISQL,
-    "dev": BIRD_DEV_NEW,
+    "dev": BIRD_DEV_ORIGINAL,
+    "dev-original": BIRD_DEV_ORIGINAL,
+    "dev-new": BIRD_DEV_NEW,
     "dev-verified": BIRD_DEV_ARCWISE,
     "dev-mini": BIRD_DEV_MINI,
     "train-original": BIRD_TRAIN_ORIGINAL,
@@ -187,7 +189,7 @@ dataset_map_user = {
 dataset_map = {dataset.name: dataset for dataset in dataset_map_user.values()}
 
 
-def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs: dict[str, Any]):
+def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs: Any):
     class ResolveDatasetAction(argparse.Action):
         @override
         def __call__(
@@ -210,7 +212,7 @@ def add_parser_dataset_arguments(parser: argparse.ArgumentParser, **add_argument
     parser.add_argument("--dataset", **parser_kwargs)
 
 
-def add_parser_database_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs: dict[str, Any]):
+def add_parser_database_arguments(parser: argparse.ArgumentParser, **add_argument_kwargs: Any):
     class ResolveDatabaseAction(argparse.Action):
         @override
         def __call__(
