@@ -724,6 +724,12 @@ def main():
         action="store_true",
         help="Evaluate and print the summary without writing result files.",
     )
+    parser.add_argument(
+        "--only-predicted-question-ids",
+        "--partial",
+        action="store_true",
+        help="Evaluate only questions present in the trajectory chunks, for deterministic rollout subsets.",
+    )
     args = parser.parse_args()
 
     summary = evaluate_experiment(
