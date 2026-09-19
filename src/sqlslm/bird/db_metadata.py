@@ -5,6 +5,7 @@ from pathlib import Path
 
 from tqdm.auto import tqdm
 
+from sqlslm import ROOT_DIR
 from sqlslm.db_utils import connect_readonly
 from sqlslm.models import ColumnInfo, DatabaseInfos, DbDescriptions, DbInfo, Relationship, TableInfo
 
@@ -188,7 +189,8 @@ def _load_or_create_db_metadata(path: Path, databases: BirdDatabases, db_descrip
 
 def load_or_create_db_metadata(databases: BirdDatabases, path: Path | None = None) -> DatabaseInfos:
     if path is None:
-        path = databases.meta_output_path
+        repository_path = ROOT_DIR.parent.parent / "datasets" / f"{databases.name}-db-meta.json"
+        path = repository_path if repository_path.is_file() else databases.meta_output_path
 
     if path.exists():
         return DatabaseInfos.model_validate_json(path.read_text())
