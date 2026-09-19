@@ -61,6 +61,7 @@ collection = client.get_collection(COLLECTION_NAME)
 
 # TODO: add sample values
 class ColumnPayload(TypedDict):
+    database_name: str
     db_id: str
     table_name: str
     column_name: str
@@ -106,7 +107,7 @@ def ingest_all(db_infos: DatabaseInfos):
 
         for table_name, table_info in db_info.tables.items():
             for col_name, col_info in table_info.columns.items():
-                unique_str = f"{db_id}::{table_name}::{col_name}"
+                unique_str = f"{db_infos.name}::{db_id}::{table_name}::{col_name}"
                 point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, unique_str))
                 if point_id in existing_ids:
                     skipped += 1
@@ -118,6 +119,7 @@ def ingest_all(db_infos: DatabaseInfos):
                 )
 
                 payload = ColumnPayload(
+                    database_name=db_infos.name,
                     db_id=db_id,
                     table_name=table_name,
                     column_name=col_name,
@@ -158,6 +160,7 @@ def retrieve_schema_elements(
     *,
     query: str,
     target_db_id: str,
+    target_database_name: str,
     target_table_name: str | None = None,
     collection_name: str = "agent_schema_registry",
     limit: int = 5,
@@ -170,7 +173,10 @@ def retrieve_schema_elements(
 
     prefetch_limit = limit * 2
 
-    filter_conditions = [models.FieldCondition(key="db_id", match=models.MatchValue(value=target_db_id))]
+    filter_conditions = [
+        models.FieldCondition(key="db_id", match=models.MatchValue(value=target_db_id)),
+        models.FieldCondition(key="database_name", match=models.MatchValue(value=target_database_name)),
+    ]
 
     if target_table_name:
         filter_conditions.append(

@@ -14,13 +14,14 @@ BIRD_DEV_ORIGINAL_DIR = BIRD_DIR / "bird_dev_20240627"
 BIRD_DEV_NEW_DIR = BIRD_DIR / "bird_dev_20251106_annotations"
 BIRD_DEV_MINI_DIR = BIRD_DIR / "bird_dev_mini_annotations"
 BIRD_DEV_ARCWISE_DIR = BIRD_DIR / "bird_dev_arcwise_annotations"
+BIRD_DEV_ARCWISE_SCHEMAS_DIR = BIRD_DIR / "bird_dev_arcwise_schemas"
 
 BIRD_DB_META_OUTPUT_DIR = config.DATA_ROOT / "datasets"
 BIRD_PROCESSED_DIR = paths.PROCESSED_DIR
 BIRD_REFINED_DIR = paths.REFINED_DIR
 
 
-type BirdDatabaseName = Literal["bird-train", "bird-dev", "train", "dev"]
+type BirdDatabaseName = Literal["bird-train", "bird-dev", "bird-dev-arcwise", "train", "dev", "dev-arcwise"]
 
 
 class BirdDatabases(NamedTuple):
@@ -62,6 +63,13 @@ BIRD_DB_DEV = BirdDatabases(
     descriptions_type="csv",
 )
 
+BIRD_DB_DEV_ARCWISE = BirdDatabases(
+    name="bird-dev-arcwise",
+    databases_path=BIRD_DB_DEV.databases_path,
+    descriptions_path=BIRD_DEV_ARCWISE_SCHEMAS_DIR,
+    descriptions_type="csv",
+)
+
 
 BIRD_DEV_ORIGINAL = BirdDataset(
     name="bird-dev-20240627",
@@ -84,6 +92,12 @@ BIRD_DEV_MINI = BirdDataset(
 BIRD_DEV_ARCWISE = BirdDataset(
     name="bird-dev-arcwise",
     databases=BIRD_DB_DEV,
+    annotations_path=BIRD_DEV_ARCWISE_DIR / "arcwise_plat_full.json",
+)
+
+BIRD_DEV_ARCWISE_FULL = BirdDataset(
+    name="bird-dev-arcwise-full",
+    databases=BIRD_DB_DEV_ARCWISE,
     annotations_path=BIRD_DEV_ARCWISE_DIR / "arcwise_plat_full.json",
 )
 
@@ -157,6 +171,7 @@ BIRD_TRAIN_POLISHED_DEV_500_ADDITIONS = BirdDataset(
 database_map_user: dict[str, BirdDatabases] = {
     "train": BIRD_DB_TRAIN,
     "dev": BIRD_DB_DEV,
+    "dev-arcwise": BIRD_DB_DEV_ARCWISE,
 }
 
 
@@ -171,6 +186,7 @@ dataset_map_user = {
     "dev-original": BIRD_DEV_ORIGINAL,
     "dev-new": BIRD_DEV_NEW,
     "dev-verified": BIRD_DEV_ARCWISE,
+    "dev-verified-full": BIRD_DEV_ARCWISE_FULL,
     "dev-mini": BIRD_DEV_MINI,
     "train-original": BIRD_TRAIN_ORIGINAL,
     "train-filtered": BIRD_TRAIN_FILTERED,

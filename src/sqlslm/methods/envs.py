@@ -182,12 +182,19 @@ class SemanticSearchEnvironment:
 
         self.client = client
         self.retriev_fn = retrieve_schema_elements
+        self.db_id_to_database_name = {
+            db_id: db_infos.name for db_infos in database_infos for db_id in db_infos.databases
+        }
 
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="SearchEnvWorker")
 
     def search(self, query: str, target_db_id: str, target_table_name: str | None = None) -> list[ColumnPayload]:
         points = self.retriev_fn(
-            client=self.client, query=query, target_db_id=target_db_id, target_table_name=target_table_name
+            client=self.client,
+            query=query,
+            target_db_id=target_db_id,
+            target_database_name=self.db_id_to_database_name[target_db_id],
+            target_table_name=target_table_name,
         )
         return [cast("ColumnPayload", point.payload) for point in points]  # pyright: ignore[reportInvalidCast]
 
