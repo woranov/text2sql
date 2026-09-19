@@ -190,6 +190,9 @@ def load_or_create_db_metadata(databases: BirdDatabases, path: Path | None = Non
     if path is None:
         path = databases.meta_output_path
 
+    if path.exists():
+        return DatabaseInfos.model_validate_json(path.read_text())
+
     db_descriptions = parse_descriptions(databases)
     return _load_or_create_db_metadata(path, databases=databases, db_descriptions=db_descriptions)
 

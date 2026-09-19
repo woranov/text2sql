@@ -70,8 +70,11 @@ class ColumnPayload(TypedDict):
     raw_text: str
 
 
-def get_all_collection_ids(client: QdrantClient, collection_name: str, batch_size: int = 10000) -> set[str]:
-    existing_ids = set()
+def get_collection_payloads(
+    client: QdrantClient, collection_name: str, batch_size: int = 10000
+) -> dict[str, dict[str, Any]]:
+    """Return stored payloads so ingestion can refresh stale schema points."""
+    existing_payloads: dict[str, dict[str, Any]] = {}
     next_page_offset = None
 
     while True:
@@ -79,17 +82,17 @@ def get_all_collection_ids(client: QdrantClient, collection_name: str, batch_siz
             collection_name=collection_name,
             limit=batch_size,
             offset=next_page_offset,
-            with_payload=False,
+            with_payload=True,
             with_vectors=False,
         )
 
         for record in records:
-            existing_ids.add(record.id)
+            existing_payloads[str(record.id)] = dict(record.payload or {})
 
         if next_page_offset is None:
             break
 
-    return existing_ids
+    return existing_payloads
 
 
 def ingest_all(db_infos: DatabaseInfos):
@@ -97,9 +100,10 @@ def ingest_all(db_infos: DatabaseInfos):
     metadata = []
     ids = []
     new = 0
+    updated = 0
     skipped = 0
 
-    existing_ids = get_all_collection_ids(client, COLLECTION_NAME)
+    existing_payloads = get_collection_payloads(client, COLLECTION_NAME)
 
     logger.info("Ingesting schema documents for %s...", db_infos.name)
     for db_info in db_infos.databases.values():
@@ -109,11 +113,6 @@ def ingest_all(db_infos: DatabaseInfos):
             for col_name, col_info in table_info.columns.items():
                 unique_str = f"{db_infos.name}::{db_id}::{table_name}::{col_name}"
                 point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, unique_str))
-                if point_id in existing_ids:
-                    skipped += 1
-                    continue
-
-                new += 1
                 text_to_embed = (
                     f"Database: {db_id} | Table: {table_name} | Column: {col_name}\nDescription: {col_info.description}"
                 )
@@ -127,6 +126,16 @@ def ingest_all(db_infos: DatabaseInfos):
                     is_primary_key=col_name in table_info.primary_key,
                     raw_text=text_to_embed,
                 )
+                existing_payload = existing_payloads.get(point_id)
+                if existing_payload is not None and all(
+                    existing_payload.get(key) == value for key, value in payload.items()
+                ):
+                    skipped += 1
+                    continue
+                if existing_payload is None:
+                    new += 1
+                else:
+                    updated += 1
 
                 inference_options = {"cuda": CUDA_AVAILABLE}
                 dense_doc = models.Document(
@@ -144,15 +153,22 @@ def ingest_all(db_infos: DatabaseInfos):
                 metadata.append(payload)
                 ids.append(point_id)
 
-    client.upload_collection(
-        collection_name=COLLECTION_NAME,
-        vectors=hybrid_documents,
-        payload=metadata,
-        ids=ids,
-        batch_size=BATCH_SIZE,
-        parallel=PARALLEL,
+    if ids:
+        client.upload_collection(
+            collection_name=COLLECTION_NAME,
+            vectors=hybrid_documents,
+            payload=metadata,
+            ids=ids,
+            batch_size=BATCH_SIZE,
+            parallel=PARALLEL,
+        )
+    logger.info(
+        "Schema ingestion complete for %s (new: %d, updated: %d, skipped: %d)",
+        db_infos.name,
+        new,
+        updated,
+        skipped,
     )
-    logger.info("Schema ingestion complete for %s (new: %d, skipped: %d)", db_infos.name, new, skipped)
 
 
 def retrieve_schema_elements(
