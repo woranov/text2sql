@@ -24,6 +24,7 @@ data/processed/*.json
 datasets/*.jsonl
 datasets/*.json
 !datasets/bird-dev-db-meta.json
+!datasets/bird-dev-arcwise-db-meta.json
 !datasets/bird-train-db-meta.json
 
 scratch/
