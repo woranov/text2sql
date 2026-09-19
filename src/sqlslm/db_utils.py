@@ -11,6 +11,10 @@ EMPTY_RESULT_HASH = hashlib.md5(b"[]").hexdigest()
 
 
 def query_output_hash(output: list[tuple[Any, ...]], ignore_order: bool = True, ignore_duplicates: bool = False) -> str:
+    output = [
+        tuple(int(value) if isinstance(value, float) and value.is_integer() else value for value in row)
+        for row in output
+    ]
     if ignore_duplicates:
         output = list(set(output))
     if ignore_order:
