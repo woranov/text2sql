@@ -157,10 +157,13 @@ class Progress:
 
 
 def parquet_writer_worker(
-    write_queue: Queue[list[dict[str, Any]] | None], output_dir: Path, schema: pa.Schema, progress: Progress
+    write_queue: Queue[list[dict[str, Any]] | None],
+    output_dir: Path,
+    schema: pa.Schema,
+    progress: Progress,
+    chunk_idx: int = 0,
 ):
     output_dir.mkdir(parents=True, exist_ok=True)
-    chunk_idx = 0
 
     while True:
         batch_results = write_queue.get()
@@ -254,6 +257,7 @@ class FullExperimentConfig(BaseModel):
     dataset_name: str
     candidate_start: int = Field(default=0, ge=0)
     num_candidates: int = Field(default=1, ge=1)
+    resume_existing: bool = False
     status: str = "pending"
     progress: Progress = Field(default_factory=Progress)
 
@@ -273,6 +277,7 @@ class FullExperimentConfig(BaseModel):
             dataset_name=self.dataset_name,
             candidate_start=self.candidate_start,
             num_candidates=self.num_candidates,
+            resume_existing=self.resume_existing,
             status=self.status,
             progress=self.progress,
             dataset=dataset,
@@ -299,7 +304,44 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
     vllm_config = experiment_config.inference_args
     dataset = experiment_config.dataset
     progress = experiment_config.progress
-    progress.total = len(dataset) * experiment_config.num_candidates
+    expected_pairs = {
+        (str(entry.question_id), candidate_id)
+        for entry in dataset
+        for candidate_id in range(
+            experiment_config.candidate_start,
+            experiment_config.candidate_start + experiment_config.num_candidates,
+        )
+    }
+    existing_pairs: set[tuple[str, int]] = set()
+    existing_chunk_paths = sorted(experiment_config.output_dir.glob("chunk_*.parquet"))
+    if existing_chunk_paths and not experiment_config.resume_existing:
+        raise FileExistsError(
+            f"Trajectory chunks already exist in {experiment_config.output_dir}; "
+            "enable resume_existing to preserve them."
+        )
+    for chunk_path in existing_chunk_paths:
+        table = pq.read_table(chunk_path, columns=["question_id", "candidate_id", "error"])
+        for row in table.to_pylist():
+            pair = (str(row["question_id"]), int(row["candidate_id"]))
+            if pair in existing_pairs:
+                raise ValueError(f"Duplicate existing trajectory key {pair!r} in {experiment_config.output_dir}")
+            existing_pairs.add(pair)
+
+    unexpected_pairs = existing_pairs - expected_pairs
+    if unexpected_pairs:
+        examples = sorted(unexpected_pairs)[:5]
+        raise ValueError(f"Existing chunks contain unexpected trajectory keys, for example: {examples}")
+
+    progress.total = len(expected_pairs)
+    progress.completed = len(existing_pairs)
+    if existing_pairs:
+        logger.info(
+            "Resuming %s with %d/%d trajectories already present; %d remain.",
+            experiment_config.output_dir,
+            len(existing_pairs),
+            len(expected_pairs),
+            len(expected_pairs - existing_pairs),
+        )
 
     semaphore = asyncio.Semaphore(vllm_config.max_concurrent_entries)
 
@@ -320,8 +362,16 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
         experiment_config.save()
 
     save_queue = Queue()
+    next_chunk_idx = (
+        max(
+            (int(path.stem.removeprefix("chunk_")) for path in existing_chunk_paths),
+            default=-1,
+        )
+        + 1
+    )
     writer_thread = threading.Thread(
-        target=parquet_writer_worker, args=(save_queue, experiment_config.output_dir, dataset_schema, progress)
+        target=parquet_writer_worker,
+        args=(save_queue, experiment_config.output_dir, dataset_schema, progress, next_chunk_idx),
     )
     writer_thread.start()
 
@@ -353,7 +403,7 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
     writer_chunk_size = experiment_config.writer_chunk_size
 
     current_chunk = []
-    pbar = tqdm(total=progress.total, desc="Agent Trajectories", unit="req")
+    pbar = tqdm(total=progress.total, initial=progress.completed, desc="Agent Trajectories", unit="req")
 
     async def bounded_process(entry: models.SupportsInference, candidate_id: int):
         async with semaphore:
@@ -397,6 +447,7 @@ async def run_batch_inference(experiment_config: FullExperimentConfigWithDataset
             experiment_config.candidate_start,
             experiment_config.candidate_start + experiment_config.num_candidates,
         )
+        if (str(entry.question_id), candidate_id) not in existing_pairs
     ]
     try:
         await asyncio.gather(*tasks)

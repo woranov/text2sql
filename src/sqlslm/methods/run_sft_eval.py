@@ -75,6 +75,7 @@ class SftEvaluationConfig:
     num_candidates: int = 1
     sampling_seed: int | None = None
     sql_tool_timeout_sec: float | None = 60.0
+    resume_existing: bool = False
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -151,6 +152,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Number of consecutive candidate IDs to generate per question.",
     )
+    parser.add_argument(
+        "--resume-existing",
+        action="store_true",
+        help="Keep existing trajectory chunks and generate only missing question/candidate pairs.",
+    )
     return parser
 
 
@@ -174,7 +180,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         raise ValueError("num_candidates must be positive")
     rank = _adapter_rank(adapter) if adapter is not None else None
     output_dir = config.output_dir.resolve()
-    if output_dir.exists() and any(output_dir.iterdir()):
+    if output_dir.exists() and any(output_dir.iterdir()) and not config.resume_existing:
         raise FileExistsError(f"Evaluation output directory is not empty: {output_dir}")
     condition = CONDITIONS[config.condition]
     if config.system_prompt is not None:
@@ -240,6 +246,7 @@ def build_sft_experiment(config: SftEvaluationConfig) -> FullExperimentConfigWit
         dataset_name=config.dataset.name,
         candidate_start=config.candidate_start,
         num_candidates=config.num_candidates,
+        resume_existing=config.resume_existing,
     )
     examples = models.InferenceExample.load_all(config.dataset.annotations_path)
     return experiment.with_dataset(examples)
@@ -280,6 +287,7 @@ def main() -> None:
         num_candidates=args.num_candidates,
         sampling_seed=args.sampling_seed,
         sql_tool_timeout_sec=args.sql_tool_timeout_sec,
+        resume_existing=args.resume_existing,
     )
     asyncio.run(run_sft_evaluation(config))
 
