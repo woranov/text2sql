@@ -37,3 +37,4 @@ evals/
 /*.log
 
 .env
+/tmp
