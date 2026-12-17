@@ -7,77 +7,68 @@ PROJECT_SOURCE_DIR=""
 
 # Start embedded Qdrant server in the background
 echo "Starting internal Qdrant server..."
-(cd /opt/qdrant &&
-    QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:-} \
-        QDRANT__SERVICE__HOST="0.0.0.0" \
+(
+    cd /opt/qdrant
+    if [[ -n "${QDRANT_API_KEY:-}" ]]; then
+        export QDRANT__SERVICE__API_KEY="$QDRANT_API_KEY"
+    fi
+    QDRANT__SERVICE__HOST="127.0.0.1" \
         QDRANT__STORAGE__STORAGE_PATH="${QDRANT_PATH:-/workspace/qdrant_storage}" \
-        ./qdrant) &
+        ./qdrant
+) &
 
 # Wait for Qdrant to spin up
 sleep 1
 
-if [ -d "/project" ] && [ "$(ls -A /project 2>/dev/null)" ]; then
-    echo "Local mount detected at /project. Installing package..."
-    pip install --no-cache-dir /project
-    rm -rf /project/build
-    PROJECT_SOURCE_DIR="/project"
-else
-    echo "No local /project mount detected. Proceeding with GitHub checkout..."
-
-    GITHUB_REPO="${PROJECT_GITHUB_REPO:-}"
-    if [ -n "${GITHUB_ACCESS_TOKEN:-}" ] && [ -n "$GITHUB_REPO" ]; then
-        REPO_NAME=$(basename "${GITHUB_REPO%.git}")
-        TARGET_DIR="/workspace/$REPO_NAME"
-
-        if [ ! -d "$TARGET_DIR" ]; then
-            echo "Cloning $GITHUB_REPO into $TARGET_DIR..."
-            git clone "https://${GITHUB_ACCESS_TOKEN}@github.com/${GITHUB_REPO}.git" "$TARGET_DIR" || echo "WARNING: git clone failed"
+if [[ -f /project/pyproject.toml ]]; then
+    PROJECT_SOURCE_DIR=/project
+    pip install --no-cache-dir "$PROJECT_SOURCE_DIR"
+elif [[ -n "${PROJECT_GITHUB_REPO:-}" ]]; then
+    repo="${PROJECT_GITHUB_REPO%.git}"
+    PROJECT_SOURCE_DIR="/workspace/${repo##*/}"
+    (
+        # Keep optional private checkout credentials out of the saved remote URL.
+        if [[ -n "${GITHUB_ACCESS_TOKEN:-}" ]]; then
+            auth=$(printf 'x-access-token:%s' "$GITHUB_ACCESS_TOKEN" | base64 -w0)
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+            export GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+        fi
+        if [[ -d "$PROJECT_SOURCE_DIR/.git" ]]; then
+            git -C "$PROJECT_SOURCE_DIR" pull --ff-only
         else
-            echo "Repository directory $TARGET_DIR already exists."
-            echo "Updating existing repository..."
-            cd "$TARGET_DIR" && git pull && cd - >/dev/null || echo "WARNING: git pull failed"
+            git clone "https://github.com/$repo.git" "$PROJECT_SOURCE_DIR"
         fi
-
-        if [ -d "$TARGET_DIR" ]; then
-            echo "Copying dataset files from project repo to data root..."
-            cp "$TARGET_DIR/datasets/*.json" "${DATA_ROOT:-/workspace}/datasets/" || echo "WARNING: copying dataset files failed"
-            echo "Installing project from GitHub in editable mode..."
-            pip install --no-cache-dir -e "$TARGET_DIR" || echo "WARNING: pip install project failed"
-            PROJECT_SOURCE_DIR="$TARGET_DIR"
-        fi
-    else
-        echo "Warning: No /project mounted and no GITHUB_ACCESS_TOKEN or PROJECT_GITHUB_REPO provided. Skipping installation."
-    fi
+    )
+    pip install --no-cache-dir -e "$PROJECT_SOURCE_DIR"
+else
+    echo "No project mounted or PROJECT_GITHUB_REPO set. Skipping package installation."
 fi
 
-# Seed the notebook from the project version installed above. The workspace is
-# persistent, so never overwrite a notebook the user may already have edited.
-TRAINING_NOTEBOOK_TARGET="${DATA_ROOT:-/workspace}/train-sft.ipynb"
-if [ -n "$PROJECT_SOURCE_DIR" ]; then
-    TRAINING_NOTEBOOK_SOURCE="$PROJECT_SOURCE_DIR/notebooks/train-sft.ipynb"
-    if [ -f "$TRAINING_NOTEBOOK_SOURCE" ] && [ ! -e "$TRAINING_NOTEBOOK_TARGET" ]; then
-        cp "$TRAINING_NOTEBOOK_SOURCE" "$TRAINING_NOTEBOOK_TARGET"
-        echo "Created training notebook at $TRAINING_NOTEBOOK_TARGET"
-    elif [ ! -f "$TRAINING_NOTEBOOK_SOURCE" ]; then
-        echo "WARNING: Training notebook not found at $TRAINING_NOTEBOOK_SOURCE"
-    fi
+# The image can use a project mount or an editable checkout with a separate data volume.
+data_root="${DATA_ROOT:-/workspace}"
+if [ -n "$PROJECT_SOURCE_DIR" ] && ! [ "$PROJECT_SOURCE_DIR" -ef "$data_root" ]; then
+    mkdir -p "$data_root"/{datasets,databases/train,databases/dev,synthesis}
+    cp -Rn "$PROJECT_SOURCE_DIR"/datasets/. "$data_root/datasets/"
+    for split in train dev; do
+        cp -n "$PROJECT_SOURCE_DIR/databases/$split/"*.json "$data_root/databases/$split/"
+    done
+    cp -Rn "$PROJECT_SOURCE_DIR/databases/dev/arcwise_schemas" "$data_root/databases/dev/"
+    cp -n "$PROJECT_SOURCE_DIR/synthesis/plans.jsonl" "$data_root/synthesis/"
+fi
+
+if [[ -n "$PROJECT_SOURCE_DIR" && -f "$PROJECT_SOURCE_DIR/notebooks/train-sft.ipynb" ]]; then
+    cp -n "$PROJECT_SOURCE_DIR/notebooks/train-sft.ipynb" "$data_root/train-sft.ipynb"
 fi
 
 export HF_HUB_ENABLE_HF_TRANSFER=1
-
-PRELOAD_MODEL="${HF_PRELOAD_MODEL:-}"
-EMBEDDING_DENSE_MODEL="${EMBEDDING_DENSE_MODEL:-}"
-EMBEDDING_SPARSE_MODEL="${EMBEDDING_SPARSE_MODEL:-}"
-
-if [ -n "${PRELOAD_MODEL}" ]; then
-    echo "Pre-downloading model: $PRELOAD_MODEL" || echo "WARNING: hf download failed"
-    hf download "$PRELOAD_MODEL"
+if [[ -n "${HF_PRELOAD_MODEL:-}" ]]; then
+    hf download "$HF_PRELOAD_MODEL"
 fi
-if [ -n "${EMBEDDING_DENSE_MODEL}" ]; then
-	python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='$EMBEDDING_DENSE_MODEL').embed(['preload test'])" || echo "WARNING: fastembed preload failed"
+if [[ -n "${EMBEDDING_DENSE_MODEL:-}" ]]; then
+    python -c 'import os; from fastembed import TextEmbedding; TextEmbedding(model_name=os.environ["EMBEDDING_DENSE_MODEL"])' || echo "WARNING: dense preload failed"
 fi
-if [ -n "${EMBEDDING_SPARSE_MODEL}" ]; then
-	python -c "from fastembed import SparseTextEmbedding; SparseTextEmbedding(model_name='$EMBEDDING_SPARSE_MODEL').embed(['preload test'])" || echo "WARNING: fastembed sparse preload failed"
+if [[ -n "${EMBEDDING_SPARSE_MODEL:-}" ]]; then
+    python -c 'import os; from fastembed import SparseTextEmbedding; SparseTextEmbedding(model_name=os.environ["EMBEDDING_SPARSE_MODEL"])' || echo "WARNING: sparse preload failed"
 fi
 
 # If a command was provided, execute it first (e.g. for local overrides)
@@ -86,18 +77,16 @@ if [ "$#" -gt 0 ]; then
 fi
 
 # Switch to the mounted workspace so interactive shells drop in the right place
-cd /workspace
+cd "$data_root"
 
 # If the base image provides /start.sh (Runpod base), delegate to it and let it own PID 1
 if [ -x /start.sh ]; then
     echo "Found /start.sh (Runpod base image). Delegating to it..."
     exec /start.sh
-else
-    # Fallback for images without /start.sh (like local docker runs)
-    echo "No /start.sh found. Starting JupyterLab manually..."
-    cd / &&
-    nohup python3 -m jupyter lab --allow-root --no-browser --port=8888 --ip=* --FileContentsManager.delete_to_trash=False --ServerApp.terminado_settings='{"shell_command":["/bin/bash"]}' --IdentityProvider.token=${JUPYTER_PASSWORD:-} --ServerApp.allow_origin=* --ServerApp.preferred_dir=/workspace &> /jupyter.log &
-
-    echo "Container idling in the background..."
-    wait
 fi
+
+# Use Jupyter's generated token unless a token was provided.
+if [[ -n "${JUPYTER_PASSWORD:-}" ]]; then
+    export JUPYTER_TOKEN="$JUPYTER_PASSWORD"
+fi
+exec python3 -m jupyter lab --allow-root --no-browser --port=8888 --ip=0.0.0.0 --ServerApp.root_dir="$data_root"

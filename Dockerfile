@@ -1,8 +1,4 @@
 FROM runpod/base:1.0.3-cuda1290-ubuntu2404
-# let vllm pick torch version
-
-# FROM runpod/pytorch:1.0.3-cu1290-torch290-ubuntu2404
-# FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
 
 RUN apt-get update --yes && \
     apt-get install --yes --no-install-recommends cuda-compat-12-8 && \
@@ -13,15 +9,16 @@ ENV DATA_ROOT=/workspace \
     FASTEMBED_CACHE_PATH=/workspace/fastembed_cache \
     HF_HOME=/workspace/hf_cache \
     QDRANT_PATH=/workspace/qdrant_storage \
-    QDRANT_URL=http://localhost:6333
+    QDRANT_URL=http://127.0.0.1:6333
 
 WORKDIR /app
 
-COPY --from=qdrant/qdrant:latest /qdrant /opt/qdrant
+COPY --from=qdrant/qdrant:v1.18.1@sha256:45f8e3ddc2570a4d029877e1b5ec1045c19b3852b4e22a55c7f43b05aea0ca89 /qdrant /opt/qdrant
 
-RUN pip uninstall -y onnxruntime onnxruntime-gpu || true && \
+# FastEmbed uses the GPU build of ONNX Runtime in this image.
+RUN pip uninstall -y onnxruntime onnxruntime-gpu && \
     pip install --no-cache-dir fastembed && \
-    pip uninstall -y onnxruntime || true && \
+    pip uninstall -y onnxruntime && \
     pip install --no-cache-dir onnxruntime-gpu
 
 RUN pip install --no-cache-dir \
@@ -38,26 +35,23 @@ RUN pip install --no-cache-dir \
     accelerate==1.12.0 \
     bitsandbytes==0.49.2 \
     datasets==4.8.3 \
-    wandb==0.28.0 && \
-    python -c "import onnxruntime as ort; providers = ort.get_available_providers(); assert 'CUDAExecutionProvider' in providers, providers" && \
-    dependency_check_output="$(pip check 2>&1 || true)" && \
-    printf '%s\n' "$dependency_check_output" && \
-    unexpected_dependency_errors="$(printf '%s\n' "$dependency_check_output" | sed '/^fastembed .* requires onnxruntime, which is not installed\.$/d')" && \
-    test -z "$unexpected_dependency_errors"
+    wandb==0.28.0
 
 # Qwen3.5 uses gated linear-attention layers. The Transformers fallback is
 # substantially slower and more memory hungry at the 25k-token training tail.
 RUN pip install --no-cache-dir "flash-linear-attention[cuda]==0.5.2" && \
-    MAX_JOBS=4 pip install --no-cache-dir --no-build-isolation causal-conv1d==1.6.2.post1 && \
+    MAX_JOBS=4 pip install --no-cache-dir --no-build-isolation causal-conv1d==1.6.2.post1
+
+# pip sees onnxruntime-gpu as a different package from FastEmbed's CPU dependency.
+RUN python -c "import onnxruntime as ort; assert 'CUDAExecutionProvider' in ort.get_available_providers()" && \
     dependency_check_output="$(pip check 2>&1 || true)" && \
     printf '%s\n' "$dependency_check_output" && \
     unexpected_dependency_errors="$(printf '%s\n' "$dependency_check_output" | sed '/^fastembed .* requires onnxruntime, which is not installed\.$/d')" && \
     test -z "$unexpected_dependency_errors"
 
-
 COPY run.sh /app/run.sh
 RUN chmod +x /app/run.sh
 
-EXPOSE 8000 8888 6333
+EXPOSE 8888
 
 CMD ["/bin/bash", "/app/run.sh"]

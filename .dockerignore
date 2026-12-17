@@ -1,9 +1,4 @@
-venv/
-.env
-__pycache__/
-*.pyc
-.git
-.gitignore
-dist/
-build/
-*.egg-info
+# The image installs the project at startup from a mount or checkout.
+*
+!Dockerfile
+!run.sh

@@ -12,29 +12,29 @@ venv/
 .DS_Store
 Thumbs.db
 
-data/**/*.jsonl
-batches/**/*.jsonl
+# Downloaded inputs
+/datasets/sources/
+/databases/train/train_databases/
+/databases/dev/dev_databases/
+/databases/*/*.zip
 
-datasets/bird-bench/bird_train_original/
-datasets/bird-bench/bird_train_revisql_annotations/
-datasets/bird-bench/bird_dev_20240627/
-datasets/bird-bench/bird_dev_arcwise_annotations/
-
-data/processed/*.json
-datasets/*.jsonl
-datasets/*.json
-!datasets/bird-dev-db-meta.json
-!datasets/bird-dev-arcwise-db-meta.json
-!datasets/bird-train-db-meta.json
-
+# Local outputs and caches
+/synthesis/*
+!/synthesis/plans.jsonl
+/evals/
+/checkpoints/
+*qdrant/
+notebooks/token-counts.sqlite*
+notebooks/figures/
+.ruff_cache/
+.pytest_cache/
 scratch/
 backup/
-outputs/**/*.parquet
-synthesis/
-*qdrant/
-evals/**/*.parquet
-evals/
-/*.log
-
+outputs/
+tmp/
+*.log
 .env
-/tmp
+
+# Thesis materials
+/doc/
+/notes/
