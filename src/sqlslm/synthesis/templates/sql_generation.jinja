@@ -1,0 +1,47 @@
+Write an executable SQLite query for the current objective. Continue the schema-linking reasoning without repeating the goal, plan or objective heading. Explain your query design, checks and corrections.
+{% if final %}
+Answer the original question with one standalone query. Return exactly the requested columns in order. Omit helper columns, extra identifiers and unrequested encodings.
+{% else %}
+Produce only the intermediate result for this objective. Keep the keys and values required downstream and preserve the full population, including zero-match entities when appropriate.
+{% endif %}
+{% if multi_step %}
+Use this plan to place the current objective in context. Preserve the grain of any earlier grouped or deduplicated results.
+{{ plan.fixed_prose }}
+{% endif %}
+Check the selected columns, join paths, predicates, units and encodings against the linking conclusions. Explain any departure. Give expressions and subqueries meaningful aliases.
+
+<schema_linking_reasoning>
+{{ linking_reasoning }}
+</schema_linking_reasoning>
+
+SQL checks:
+- Establish what one row represents in each source and in the result. Avoid counting both totals and detail rows. Check one-to-many joins before aggregating. Preaggregate or count distinct entity keys where appropriate.
+- COUNT(*) counts rows and COUNT(column) skips NULLs. For outer joins, count a matching child key when zero matches should give zero. For nullable exclusions, decide whether to include NULL explicitly. Use IS NULL or IS NOT NULL. Prefer NOT EXISTS to NOT IN with a nullable subquery.
+- Use HAVING for aggregate conditions. Distinguish separate-row conditions, temporal boundaries and latest-state logic.
+- Use real division for ratios. Distinguish the average of individual rates from a population rate, which requires weighting by group size.
+- Check NULLs and ties in rankings. For all maxima, compare against a MAX subquery or join on the maximum. Use LIMIT 1 only when one result is wanted and ties are irrelevant.
+- Recompute derived values in SQL. Only use literals from the specification or verified encodings of a requested value.
+{% if condition.run_sql %}
+Use run_sql to test drafts and check relevant empty strings, NULLs and join multiplicities. Test the exact submitted query unless it has already been executed. Explain and correct any errors.
+{% else %}
+Verify the query against the supplied schema and linking conclusions without claiming execution.
+{% endif %}
+{% if reference_empty %}
+The complete question may have a valid empty result.
+{% else %}
+The complete question has a nonempty answer. If the final query returns no rows, recheck the joins, filters, encodings and dates.
+{% endif %}
+
+{% include "common.jinja" %}
+
+{% if final %}
+If you discuss a draft that has not appeared in a tool call, show it in a fenced SQL block before reviewing it.
+Before calling submit_sql, include a section headed exactly `Review:` in the same reasoning block:
+1. Quote the requested outputs in order. Verify each projected field and its representation. For yes/no answers, "YES" or "NO" is usually expected.
+2. Check the population, result grain, filters, measures and tie handling against the question.
+3. Verify each column and join and explain the case sensitivity of textual equality predicates.
+4. Check applicable SQL pitfalls and any corrections. Revisit the question-specific checks above when relevant.
+{% else %}
+Include the intermediate query in a fenced SQL block and explain the result it supplies to the next objective.
+{% endif %}
+End the stage with a separate submit_sql call containing the complete query.

@@ -1,0 +1,17 @@
+Database Engine: {{ dialect }}
+
+Database Schema:
+{{ schema }}
+
+Reference Question:
+{{ question }}
+
+Steps:
+{% for step in steps %}
+{{ loop.index }}. Step '{{ step.name }}'{% if step.uses %} (uses previous step {{ step.uses | join(", ") }}){% endif %}:
+Create query:
+```sql
+{{ step.sql }}
+```
+
+{% endfor %}

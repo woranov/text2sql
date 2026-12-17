@@ -1,0 +1,44 @@
+{% if condition.run_sql %}
+Use execution to check encodings, join multiplicity and assumptions. A plausible result does not prove the query answers the question. Preserve exact comparisons, wildcards and boundaries. Recompute derived extrema, dates, counts and thresholds inside the query.
+{% endif %}
+Use case-normalized equality for human-readable names and labels unless case matters. Preserve exact identifiers and codes. Do not broaden an equality into a substring match.
+
+{% if "grain_metric" in rules %}
+Separate the entity population from the child rows contributing to each metric. Grouping filtered child rows loses entities with zero matches. When the question includes those entities, start from the parent table and restrict matching rows in the join or a subquery. Count a non-null child key and decide how to handle empty sums or averages. Keep the full population when comparing, averaging or ranking per-entity measures.
+{% endif %}
+{% if "output_ranking" in rules %}
+Identify the ranked entity, measure and tie policy. Verify uniqueness or aggregate repeated records per entity before ranking. Preserve any required MAX, MIN, SUM, AVG or COUNT and return only the requested fields.
+{% endif %}
+{% if "query_scope" in rules %}
+Avoid additional category, subtype and role filters unless the question or a supplied definition requires them.
+{% endif %}
+{% if "join_value" in rules %}
+Verify each column's owning table, every join key, key multiplicity and literal encoding. Compare plausible join paths and check for repeated metadata rows that could multiply facts. Check type or region fields for aggregate rows mixed with individual entities. Match complete names as a unit. Exclude capitalization variants when excluding a canonical name unless case is meaningful.
+{% endif %}
+{% if "compound_scope" in rules %}
+For each independent result, establish its population, filters, measure and output. Use separate branches when conditions differ so they do not leak across calculations.
+{% endif %}
+{% if "negative_existence" in rules %}
+Distinguish missing rows from zero or NULL attributes. Preserve the target population and use NOT EXISTS or a NULL-safe anti-join on the relationship key.
+{% endif %}
+{% if "evidence_predicate" in rules %}
+Preserve specified predicate columns, values, operators and wildcard placement. Check strict versus inclusive boundaries and avoid speculative fuzzy matches.
+{% endif %}
+{% if "discovered_value" in rules %}
+Check for sentinels, mixed numeric and nonnumeric text, alternate spellings and placeholder values before casting or aggregating. SQLite casts nonnumeric text to zero.
+{% if condition.run_sql %}
+Inspect distinct values for which `CAST(value AS REAL) = 0` to distinguish invalid strings from actual zeros.
+{% endif %}
+Recompute any discovered extremum or threshold in a subquery or CTE.
+{% endif %}
+{% if "defined_metric" in rules %}
+Write the metric as a formula. Verify numerator, denominator, grouping, units and scale factor. Keep the specified operands and operators. Distinguish totals from per-unit values and percentages from per-N rates. Convert thresholds numerically into the stored unit before comparing. If units are unclear, check related columns and observed ranges.
+{% endif %}
+{% if "entity_identity" in rules %}
+Identify the real-world entity being counted and the key that represents it across records. Check repeated and NULL identifiers. COUNT(DISTINCT id) skips NULLs. If a fallback identity is necessary, use attributes of the same entity, never a record or event key.
+{% endif %}
+{% for rule in extra_rules %}
+- {{ rule }}
+{% endfor %}
+Apply these checks without mentioning system instructions, rule names or the synthesis process.
+Write exactly one <reasoning>...</reasoning> block per response followed by a structured tool call. Do not write tool calls or observations as text. Keep tool use, checks and corrections within the current objective.

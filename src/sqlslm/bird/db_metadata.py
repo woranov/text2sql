@@ -1,15 +1,17 @@
+# parsing and collecting database metadata via introspection and description files. Largely manually implemented.
+
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from tqdm.auto import tqdm
 
-from sqlslm import ROOT_DIR
-from sqlslm.db_utils import connect_readonly
+from sqlslm.bird.db_utils import connect_readonly
 from sqlslm.models import ColumnInfo, DatabaseInfos, DbDescriptions, DbInfo, Relationship, TableInfo
 
-from .datasets import BirdDatabases, add_parser_database_arguments
+from .databases import DATABASES, BirdDatabases
 from .db_descriptions import parse_descriptions
 
 _ONE_TIME_ANALYSIS_COMPLETE_TAG_NAME = ".ANALYSIS_DID_RUN"
@@ -25,20 +27,17 @@ def ensure_table_analysis_ran(databases_path: Path):
 
     logger.info("Running one-time ANALYZE on all databases in %s", databases_path)
     for db_path in databases_path.glob("**/*.sqlite"):
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute("ANALYZE")
             conn.execute("PRAGMA optimize")
 
     tag_file_location.touch()
 
 
-# NOTE: databases had tables that were not used:
-#   https://github.com/AlibabaResearch/DAMO-ConvAI/issues/166
-#   although apparently this is no longer the case, keeping this for robustness.
-def get_visible(descriptions_path: Path) -> dict[str, dict[str, set[str]]]:
+def get_visible(databases_path: Path) -> dict[str, dict[str, set[str]]]:
     data: dict[str, dict[str, set[str]]] = {}
 
-    json_info_path = next(descriptions_path.parent.glob("*_tables.json"))
+    json_info_path = next(databases_path.parent.glob("*_tables.json"))
     info_data = json.loads(json_info_path.read_text())
 
     for db_info in info_data:
@@ -55,7 +54,7 @@ def _create_db_info(db_path: Path, descriptions: DbDescriptions, visibility: dic
     db_id = db_path.stem
     db_descriptions = descriptions.get_db_comments(db_id)
 
-    with connect_readonly(db_path) as conn:
+    with closing(connect_readonly(db_path)) as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -68,7 +67,6 @@ def _create_db_info(db_path: Path, descriptions: DbDescriptions, visibility: dic
 
         table_infos: dict[str, TableInfo] = {}
 
-        # -------- First pass: columns + PKs --------
         for table_name, ddl in tables:
             cursor.execute(f'PRAGMA table_info("{table_name}")')
 
@@ -116,7 +114,6 @@ def _create_db_info(db_path: Path, descriptions: DbDescriptions, visibility: dic
                 relationships=[],  # filled in second pass
             )
 
-        # -------- Second pass: foreign keys --------
         for table_name in table_infos:
             cursor.execute(f'PRAGMA foreign_key_list("{table_name}")')
             fk_rows = cursor.fetchall()
@@ -164,71 +161,32 @@ def _create_db_info(db_path: Path, descriptions: DbDescriptions, visibility: dic
         return DbInfo(db_id=db_id, tables=table_infos)
 
 
-def _load_or_create_db_metadata(path: Path, databases: BirdDatabases, db_descriptions: DbDescriptions):
-    ensure_table_analysis_ran(databases.databases_path)
+def load_or_create_db_metadata(databases: BirdDatabases, *, force: bool = False) -> DatabaseInfos:
+    path = databases.meta_output_path
+    if path.is_file() and not force:
+        return DatabaseInfos.model_validate_json(path.read_bytes())
 
-    if path.exists():
-        return DatabaseInfos.model_validate_json(path.read_text())
-
+    db_paths = sorted(databases.databases_path.glob("*/*.sqlite"))
+    if not db_paths:
+        raise FileNotFoundError(f"No BIRD databases in {databases.databases_path}. Run ./download-bird.sh first.")
+    descriptions = parse_descriptions(databases)
     visibility = get_visible(databases.databases_path)
-
-    self = DatabaseInfos(
+    ensure_table_analysis_ran(databases.databases_path)
+    metadata = DatabaseInfos(
         name=databases.name,
-        databases={
-            db_path.stem: _create_db_info(
-                db_path=db_path, descriptions=db_descriptions, visibility=visibility[db_path.stem]
-            )
-            for db_path in tqdm(list(databases.databases_path.glob("**/*.sqlite")))
-        },
+        databases={db.stem: _create_db_info(db, descriptions, visibility[db.stem]) for db in tqdm(db_paths)},
     )
-    path.write_text(self.model_dump_json(indent=2))
-    logger.debug("Saved database info to %s", path)
-
-    return self
-
-
-def load_or_create_db_metadata(databases: BirdDatabases, path: Path | None = None) -> DatabaseInfos:
-    if path is None:
-        repository_path = ROOT_DIR.parent.parent / "datasets" / f"{databases.name}-db-meta.json"
-        path = repository_path if repository_path.is_file() else databases.meta_output_path
-
-    if path.exists():
-        return DatabaseInfos.model_validate_json(path.read_text())
-
-    db_descriptions = parse_descriptions(databases)
-    return _load_or_create_db_metadata(path, databases=databases, db_descriptions=db_descriptions)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(metadata.model_dump_json(indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return metadata
 
 
 if __name__ == "__main__":
     import argparse
-    from contextlib import contextmanager
 
-    @contextmanager
-    def safe_write(target_path: Path):
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_suffix(".json.tmp")
-        try:
-            yield tmp_path
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-        else:
-            tmp_path.rename(target_path)
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--force", "-f", action="store_true")
-    add_parser_database_arguments(parser)
-
+    parser = argparse.ArgumentParser(description="Build BIRD schema metadata.")
+    parser.add_argument("--database", choices=DATABASES, required=True)
+    parser.add_argument("--force", action="store_true", help="Rebuild existing metadata.")
     args = parser.parse_args()
-
-    databases: BirdDatabases = args.database
-    out_path = databases.meta_output_path
-
-    if out_path.exists() and not args.force:
-        logger.info("Metadata file already exists: %s", out_path)
-        exit(1)
-
-    with safe_write(out_path) as tmp_path:
-        load_or_create_db_metadata(databases, path=tmp_path)
-
-    logger.info("Saved database info to %s", out_path)
+    load_or_create_db_metadata(DATABASES[args.database], force=args.force)

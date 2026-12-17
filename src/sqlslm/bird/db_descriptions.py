@@ -1,3 +1,5 @@
+# parsing of both .csv and .json descriptions for BIRD datasets
+
 import csv
 import io
 import json
@@ -6,7 +8,7 @@ from pathlib import Path
 
 from sqlslm.models import DbComments, DbDescriptions
 
-from .datasets import BirdDatabases
+from .databases import BirdDatabases
 
 
 def parse_json_descriptions(descriptions_path: Path) -> DbDescriptions:
@@ -47,9 +49,5 @@ def parse_csv_descriptions(databases_path: Path) -> DbDescriptions:
 
 
 def parse_descriptions(databases: BirdDatabases) -> DbDescriptions:
-    if databases.descriptions_type == "json":
-        return parse_json_descriptions(databases.descriptions_path)
-    elif databases.descriptions_type == "csv":
-        return parse_csv_descriptions(databases.descriptions_path)
-    else:
-        raise ValueError(f"Unsupported descriptions type: {databases.descriptions_type}")
+    path = databases.descriptions_path
+    return parse_json_descriptions(path) if path.suffix == ".json" else parse_csv_descriptions(path)

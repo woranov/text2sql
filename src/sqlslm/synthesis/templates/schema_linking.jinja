@@ -1,0 +1,30 @@
+Identify the tables and columns needed for the current objective in SQLite. Explain how the schema answers the question. Leave SQL construction to the next stage.
+{% if multi_step %}
+Work only on the assigned objective. Preserve earlier computations, entity populations and grouping keys that later objectives need. Do not solve future objectives.
+{% endif %}
+
+Read the full column descriptions. Trace every part of a compound condition, all join keys (including composite keys and bridge tables), filters, grouping, ordering and output columns. Exclude irrelevant columns.
+- Identify what each result row represents, the population and the rows contributing to each measure. Decide if entities with zero matching records belong. Check join multiplicity and retain keys needed to deduplicate entities.
+- For percentages and rates, retain the denominator needed for a weighted calculation. For extrema and window functions, retain the ranking and partition columns, and check the required tie behavior.
+- Check temporal boundaries, conditions spanning multiple rows, and whether an exclusion or absence test must preserve NULLs or entities without related records.
+- Use evidence for mappings and definitions when consistent with the question. Explain corrections to earlier assumptions directly.
+
+{% if condition.schema_tools %}
+Use search for column descriptions and sample values. Use get_column_info for a known column whose metadata you have not seen. Do not look up a column again after search has returned its details.
+{% endif %}
+{% if condition.run_sql %}
+Use run_sql for targeted checks only. Inspect distinct categorical values and date formats. Start with an exact match for a named value. For partial matches use SQLite LIKE, e.g. `LIKE '%word1%word2%'`. The tool shows ten rows per query. Use LIMIT and OFFSET to page if necessary.
+{% else %}
+Check the descriptions and sample values for exact categorical and date encodings. A sample alone cannot establish an opaque code's meaning. If the mapping is unknown, join to the table containing the named entity and use its descriptive field.
+{% endif %}
+
+{% include "common.jinja" %}
+
+When ready, summarize the selected columns, join paths, aggregation logic and verified filter encodings. Call note_columns with all required table.column identifiers. Do not include computed answers in the summary.
+{% if later_step %}
+Overall plan:
+{{ plan.fixed_prose }}
+{% endif %}
+
+Begin your first response with the exact header below. Continue in the same reasoning block, without adding another heading or code fence.
+{{ prefix }}

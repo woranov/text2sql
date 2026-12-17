@@ -1,0 +1,22 @@
+Database Engine: SQLite
+
+Database Schema:
+{{ schema | trim }}
+
+Reference Question:
+{{ plan.question | trim }}
+{% if evidence %}
+
+<evidence>
+{{ evidence | trim }}
+</evidence>
+{% endif %}
+{% if objective %}
+
+Current objective:
+{{ objective }}
+{% endif %}
+{% if context %}
+
+{{ context }}
+{% endif %}
