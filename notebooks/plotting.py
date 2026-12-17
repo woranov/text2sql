@@ -71,7 +71,6 @@ HALF_WIDTH = 0.48 * FULL_WIDTH
 THIRD_WIDTH = 0.31 * FULL_WIDTH
 
 if not os.environ.get("BROWSER_PATH"):
-***REMOVED***
     os.environ["BROWSER_PATH"] = str(Path("~/.local/share/choreographer/deps/chrome-linux64/chrome").expanduser())
 
 
