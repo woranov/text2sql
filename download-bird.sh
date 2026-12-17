@@ -1,111 +1,115 @@
 #!/bin/bash
+set -euo pipefail
 
-# ./download-bird.sh \
-#   -u "https://bird-bench.oss-cn-beijing.aliyuncs.com/train.zip" \
-#   -o "datasets/bird-bench/bird_train_original" \
-#   -p "train_"
-
-# ./download-bird.sh \
-#   -u "https://bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip" \
-#   -o "datasets/bird-bench/bird_dev_20240627" \
-#   -p "dev_"
-
-# Exit immediately if a command exits with a non-zero status
-set -e
-
-# --- Default Values ---
-URL="https://bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip"
-OUT_DIR="dev_original"
-PREFIX="dev_"
-# ----------------------
-
-# Function to display usage help
 usage() {
-    echo "Usage: $0 [-u url] [-o out_dir] [-p prefix]"
-    echo "  -u : Download URL (default: $URL)"
-    echo "  -o : Name of the final output directory (default: $OUT_DIR)"
-    echo "  -p : Prefix for the nested database files, e.g., 'train_' or 'dev_' (default: $PREFIX)"
-    exit 1
+    cat <<'EOF'
+Usage: download-bird.sh [-p prefix] [-u url] [-o output_dir]
+
+  -p  Dataset prefix: dev_ (default) or train_
+  -u  Override the download URL
+  -o  Override the output directory
+  -h  Show this help
+
+Examples:
+  ./download-bird.sh -p dev_ -o databases/dev
+  ./download-bird.sh -p train_ -o databases/train
+
+Default output paths are relative to DATA_ROOT, if set, or to this script's
+project directory. Only the database archive and table metadata are used.
+EOF
 }
 
-# Parse command line arguments
-while getopts "u:o:p:h" opt; do
-    case "${opt}" in
-    u) URL="${OPTARG}" ;;
-    o) OUT_DIR="${OPTARG}" ;;
-    p) PREFIX="${OPTARG}" ;;
-    h) usage ;;
-    *) usage ;;
+prefix="dev_"
+url=""
+out_dir=""
+while getopts ":p:u:o:h" opt; do
+    case "$opt" in
+        p) prefix="$OPTARG" ;;
+        u) url="$OPTARG" ;;
+        o) out_dir="$OPTARG" ;;
+        h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
     esac
 done
+shift "$((OPTIND - 1))"
+if [ "$#" -ne 0 ]; then
+    usage >&2
+    exit 2
+fi
 
-# Derive local zip name and dynamic nested paths
-ZIP_FILE=$(basename "$URL")
-TMP_DIR="tmp_extract"
-NESTED_ZIP_NAME="${PREFIX}databases.zip"
-TARGET_DB_DIR_NAME="${PREFIX}databases"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+data_root="${DATA_ROOT:-$script_dir}"
+case "$prefix" in
+    dev_)
+        url="${url:-https://bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip}"
+        out_dir="${out_dir:-$data_root/databases/dev}"
+        ;;
+    train_)
+        url="${url:-https://bird-bench.oss-cn-beijing.aliyuncs.com/train.zip}"
+        out_dir="${out_dir:-$data_root/databases/train}"
+        ;;
+    *)
+        if [ -z "$url" ] || [ -z "$out_dir" ]; then
+            echo "A custom prefix requires both -u and -o." >&2
+            exit 2
+        fi
+        ;;
+esac
 
-echo "Configuration Summary:"
-echo "  URL:       $URL"
-echo "  Output:    $OUT_DIR"
-echo "  Prefix:    $PREFIX"
-echo "----------------------------------------"
+nested_zip="$out_dir/${prefix}databases.zip"
+database_dir="$out_dir/${prefix}databases"
+tables_file="$out_dir/${prefix}tables.json"
 
-# 1. Check if the main zip or final directory already exists
-if [ -d "$OUT_DIR" ]; then
-    echo "Output directory '$OUT_DIR' already exists. Skipping main download and extraction."
-else
-    if [ -f "$ZIP_FILE" ]; then
-        echo "Found local copy of $ZIP_FILE. Skipping download."
+databases_present() {
+    [ -d "$database_dir" ] || return 1
+    if [ -f "$tables_file" ]; then
+        python3 - "$tables_file" "$database_dir" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+tables_path, database_dir = map(Path, sys.argv[1:])
+tables = json.loads(tables_path.read_text(encoding="utf-8"))
+database_ids = {entry["db_id"] for entry in tables}
+sys.exit(not database_ids or not all((database_dir / db / f"{db}.sqlite").is_file() for db in database_ids))
+PY
     else
-        echo "Downloading $ZIP_FILE..."
-        curl -L -O "$URL"
+        [ -n "$(find "$database_dir" -type f -name '*.sqlite' -print -quit)" ]
     fi
+}
 
-    echo "Cleaning up any leftover temporary extraction directory..."
-    rm -rf "$TMP_DIR"
-    mkdir -p "$TMP_DIR"
+if databases_present; then
+    echo "Database files already exist in $database_dir; skipping download."
+    exit 0
+fi
 
-    echo "Extracting main zip file..."
-    unzip -qo "$ZIP_FILE" -d "$TMP_DIR"
+mkdir -p -- "$out_dir"
+if [ -f "$nested_zip" ]; then
+    echo "Using existing archive: $nested_zip"
+    unzip -nq "$nested_zip" -d "$out_dir"
+else
+    temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/bird-download.XXXXXX")"
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    archive="$temp_dir/bird.zip"
+    echo "Downloading $url"
+    curl --fail --location --output "$archive" "$url"
+    unzip -q "$archive" -d "$temp_dir/unpacked"
 
-    # Find the single top-level folder inside the zip, explicitly ignoring __MACOSX metadata
-    INNER_FOLDER=$(find "$TMP_DIR" -maxdepth 1 -mindepth 1 -type d ! -name "__MACOSX" | head -n 1)
-
-    if [ -z "$INNER_FOLDER" ]; then
-        echo "Error: Could not find the expected top-level folder inside the zip."
+    nested_archive="$(find "$temp_dir/unpacked" -type f -name "${prefix}databases.zip" ! -path '*/__MACOSX/*' -print -quit)"
+    if [ -z "$nested_archive" ]; then
+        echo "Archive does not contain ${prefix}databases.zip." >&2
         exit 1
     fi
 
-    echo "Renaming and moving folder to '$OUT_DIR'..."
-    mv "$INNER_FOLDER" "$OUT_DIR"
-
-    # Clean up the temporary directory and downloaded zip
-    rm -rf "$TMP_DIR"
-    # rm -f "$ZIP_FILE"
+    tables="$(dirname -- "$nested_archive")/${prefix}tables.json"
+    if [ -f "$tables" ] && [ ! -e "$tables_file" ]; then
+        cp -- "$tables" "$tables_file"
+    fi
+    unzip -nq "$nested_archive" -d "$out_dir"
 fi
 
-# 2. Handle the nested database zip dynamically
-NESTED_ZIP="$OUT_DIR/$NESTED_ZIP_NAME"
-TARGET_DB_DIR="$OUT_DIR/$TARGET_DB_DIR_NAME"
-
-# Check if the target database directory is already populated
-if [ -d "$TARGET_DB_DIR" ] && [ "$(ls -A "$TARGET_DB_DIR" 2>/dev/null)" ]; then
-    echo "Target database directory '$TARGET_DB_DIR' already exists and is not empty. Skipping nested extraction."
-elif [ -f "$NESTED_ZIP" ]; then
-    echo "Found nested $NESTED_ZIP_NAME. Extracting..."
-
-    # Extract directly into OUT_DIR since the zip natively contains the $TARGET_DB_DIR_NAME folder
-    unzip -qo "$NESTED_ZIP" -d "$OUT_DIR"
-
-    # Nuke the macOS metadata that gets extracted from the inner zip
-    rm -rf "$OUT_DIR/__MACOSX"
-
-    echo "Cleaning up nested zip file..."
-    rm -f "$NESTED_ZIP"
-else
-    echo "Note: Neither $NESTED_ZIP_NAME nor an extracted '$TARGET_DB_DIR' folder was found."
+if ! databases_present; then
+    echo "Expected SQLite databases are missing from $database_dir." >&2
+    exit 1
 fi
-
-echo "Process complete! Checking '$OUT_DIR'..."
-ls -F "$OUT_DIR"
+echo "Database files are available in $database_dir."
