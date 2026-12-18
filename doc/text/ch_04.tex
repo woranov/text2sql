@@ -1,0 +1,101 @@
+% !TeX root = ../thesis.tex
+
+\chapter{Evaluation}
+
+\section{Evaluation Dataset}
+\label{sec:evaluation-dataset}
+
+We evaluate on \textbf{Arcwise-Plat-Full}, a human-audited version of BIRD Mini-Dev that corrects questions, supporting evidence, and reference SQL \citep{jin_pervasive_2026,zhu_revisql_2026}. It contains 498 questions across 11 databases from BIRD's development split. The original Mini-Dev release contained 500 examples, including two duplicates \citep{jin_pervasive_2026}. Each example pairs a natural-language question with reference SQL and, where available, supporting evidence.
+
+Arcwise's initial audit was extended by \citet{jin_pervasive_2026} through additional annotation diagnoses and human review. Their full correction variant, called Arcwise-Plat, addresses errors and ambiguities in the question and evidence as well as the SQL. ReViSQL calls this variant Arcwise-Plat-Full \citep{zhu_revisql_2026}; we use the annotation file distributed in its repository.\footnote{\url{https://github.com/uiuc-kang-lab/ReViSQL/tree/main/data}} The SQL-only variant preserves the original questions and evidence. We choose the full variant because correcting the reference query alone leaves the model with potentially ambiguous or inconsistent inputs \citep{jin_pervasive_2026}.
+
+We use the revised column descriptions released by \citet{jin_pervasive_2026}, which clarify column meanings and value encodings missing or unclear in the original BIRD documentation.\footnote{\url{https://github.com/uiuc-kang-lab/text_to_sql_benchmarks/tree/main/data/schemas}} These descriptions are supplied in the detailed-schema conditions and made available through metadata tools in the basic-schema conditions.
+
+\Needspace{6\baselineskip}
+The corrected annotations also clarify what a query must count or return. In one question, the requested percentage concerns distinct football players who preferred the left foot at least once across their season records. Its reference SQL counts distinct players rather than rows produced by joining players with their attribute records. This reflects the same attention to entity identity and aggregation grain as the BIRD-Platinum annotations used for teacher synthesis \citep{zhu_revisql_2026}.
+
+The audit also makes intended selection rules clearer. For example, one question specifies an alphabetical tie-break between events with the highest total cost. Such clarification reduces ambiguity about the expected answer rather than leaving the model to infer a selection rule from the reference SQL.
+
+The benchmark databases are separate from those used for supervised fine-tuning and internal checkpoint selection. Both internal partitions originate in BIRD's training split; none of the 11 benchmark databases occurs in either. The evaluation therefore tests the models on databases outside those used for training and checkpoint selection.
+
+Using this release also permits a secondary comparison with results reported by ReViSQL \citep{zhu_revisql_2026}. The main experiment remains the comparison between base and fine-tuned Qwen3.5-9B models under the defined tool configurations.
+
+\section{Comparison Setup}
+\label{sec:comparison-setup}
+
+\subsection{Base and Fine-Tuned Models}
+
+\paragraph{Main Experiment.}
+The primary comparison evaluates the fine-tuned Qwen3.5-9B models using the default prompt against the base model using the comprehensive prompt. The latter supplies explicit SQL-construction rules for recurring errors. Within each tool configuration, both models receive the same question, supporting evidence, initial schema context, available tools, and inference settings; their system prompts differ.
+
+The base model is also evaluated with the default prompt, allowing comparison under the same instructions. Results are reported separately for each tool configuration.
+
+\paragraph{Additional Prompt Comparison.}
+We additionally evaluate each fine-tuned model with the comprehensive prompt, keeping its adapter and other settings unchanged. This tests how the fine-tuned model responds to additional SQL guidance in the system prompt and whether that guidance improves SQL accuracy.
+
+\subsection{Comparison with Published Methods}
+We compare our results with Arcwise-Plat-Full scores reported by \citet{zhu_revisql_2026} for ReViSQL and other methods. For this comparison, we use the fine-tuned configuration and prompt with the highest observed benchmark accuracy under seven-candidate voting. The published methods differ in backbone models, training data, and inference budgets.
+
+\section{Evaluation Protocol}
+\label{sec:evaluation-protocol}
+
+\subsection{Inference Settings}
+Final evaluation uses the same inference settings as development evaluation (\autoref{sec:development-evaluation}): temperature 0.6, top-$p$ 0.95, top-$k$ 20, and base seed 42, with native thinking disabled. Each assistant response is limited to 8\,192 output tokens and each trajectory to 35 assistant turns.
+
+\subsection{Execution Accuracy}
+\label{sec:evaluation-metrics}
+The final SQL is extracted from the \texttt{<answer>} block, parsed, and executed against the question's SQLite database. Its EX-like result checksum is compared with the reference checksum using the convention in \autoref{sec:execution-accuracy}.
+
+Seven trajectories are sampled independently for each question and model configuration. \textbf{EX\%@1} measures correctness of the first sampled trajectory per question. For \textbf{EX\%@$k$}, with $k>1$, we score the answer selected from the first $k$ trajectories using the execution-result voting procedure in \autoref{sec:candidate-selection}. A question with no usable candidate counts as incorrect. We report EX\%@1 alongside the main voting result, EX\%@7, with EX\%@3 and EX\%@5 showing the effect of candidate population.
+
+\begingroup
+\clubpenalty=10000
+We also report \textbf{EX-pass@$k$}, introduced in \autoref{sec:execution-feedback}. It counts a question as successful if at least one of its first $k$ trajectories produces a correct answer. For $k=1$, it equals EX\%@1.
+\par
+\endgroup
+
+EX-pass@$k$ is an upper bound on selection accuracy within this sampled pool: it uses reference correctness to determine whether an acceptable answer was available. Its comparison with voting separates candidate availability from successful selection.
+
+\subsection{Inference Cost}
+\label{sec:inference-cost}
+Input and output tokens are reconstructed from saved conversations using the Qwen3.5 tokenizer and chat template, including the configured tool definitions. We sum the full input history and generated output at every assistant turn, and all $k$ trajectories for an EX\%@$k$ result, including unsuccessful attempts. The estimated API token cost applies fixed rates of USD~0.1063 per million input tokens and USD~0.1623 per million output tokens, recorded from OpenRouter on 4 October 2026,\footnote{Pricing snapshot source: \url{https://openrouter.ai/qwen/qwen3.5-9b}.} and is averaged per question. These are weighted-average prices, which can reflect caching and discounts.
+
+\section{Error Analysis}
+\label{sec:error-analysis}
+
+The saved evaluations distinguish generation failures, malformed answers, SQL parsing failures, and SQL execution errors from executable queries whose results disagree with the reference. We analyze these query errors using an adapted SQL error taxonomy.
+
+\subsection{Adapted SQL Error Taxonomy}
+The taxonomy of \citet{shen_study_2025} contains 29 types in seven groups, shown in \autoref{fig:error-taxonomy}. Syntax and schema errors concern malformed SQL or invalid references. Logic errors include implicit type conversion; convention errors concern misuse of stored values, types, or relationships. Semantic errors misinterpret the requested output, filters, or aggregation grain. The remaining groups cover benchmark-related mismatches and other defects.
+
+\begin{figure}[htbp]
+    \centering
+    \makebox[\textwidth][c]{\includegraphics{fig/error-taxonomy.pdf}}
+    \caption[SQL error taxonomy]{SQL error taxonomy used in the analysis, adapted from \citet{shen_study_2025}.}
+    \label{fig:error-taxonomy}
+\end{figure}
+
+\begin{samepage}
+The taxonomy's \emph{Not an Error (NER)} group includes incorrect reference SQL, equivalent output representations, and ambiguity about which tied extrema to return \citep{shen_study_2025}. In the original BIRD development set, questions often leave unclear whether to return one entity or all entities sharing an extremum. \citet{shen_study_2025} therefore include this ambiguity as a NER category rather than automatically treating a different selection as a prediction error.
+\par
+\end{samepage}
+
+In our audited setting, this ambiguity is reduced where corrected annotations clarify the intended selection. A tie-selection mismatch may still qualify as NER when the question leaves tie handling unspecified. Nevertheless, tie preservation is represented in the fine-tuning demonstrations and explicitly required by the comprehensive prompt, unless a fixed number of results is requested. Such a classification therefore does not necessarily mean that the model made no error: its instructions may still require tie preservation. Explicit selection or tie-breaking rules must still be followed.
+
+Representation-based NER labels apply only to differences that preserve the requested information. Violating explicit rounding, units, or output requirements is a prediction error. Additional attributes are treated as a projection error when they violate the specified output requirements. Errors in the reference SQL and in the model's query are recorded separately when both queries are incorrect.
+
+\subsection{Error Classification}
+\begingroup
+\setlength{\emergencystretch}{2em}
+We classify the EX-incorrect answers selected by seven-candidate voting using OpenAI's \texttt{gpt-5.6-luna} with high reasoning effort. Its context contains the question, evidence, detailed schema, and predicted and reference SQL. Agent reasoning is not supplied. For both queries, it receives column names, total row counts, previews of up to 50 rows with truncation flags, result checksums, and any execution errors or timeouts.
+
+The classifier also receives foreign-key violation counts to help assess the taxonomy's \emph{Violation of Foreign Key Integrity} category. For example, an order may refer to a customer missing from the customer table. An inner join with that table then drops the order, which can explain a result mismatch if another query retains it.
+\par
+\endgroup
+
+\begin{samepage}
+The classifier assesses both queries against the question and evidence and assigns taxonomy labels. A query may receive multiple labels for distinct mistakes. A single mistake is not counted repeatedly because it affects several SQL clauses. The classifier can report insufficient evidence instead of assigning a label. These LLM-based classifications may contain errors.
+\par
+\end{samepage}
+
+When no candidate provides an executable query, we report an execution failure if SQL was extracted from at least one trajectory, and a trajectory failure otherwise.

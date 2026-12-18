@@ -1,0 +1,95 @@
+% Shared visual styles adapted from doc/snippets/snippets.tex.
+% Preamble only: no snippet figures or content-specific environment names.
+\usepackage{tcolorbox}
+\tcbuselibrary{skins,breakable}
+\usepackage{varwidth}
+\usepackage{needspace}
+\usepackage{soul}
+\usepackage{upquote}
+
+\definecolor{BoxText}{HTML}{242830}
+\definecolor{BoxMutedText}{HTML}{727985}
+\definecolor{BoxLabelText}{HTML}{626975}
+\definecolor{BoxLightGreen}{HTML}{EAF7F0}
+\definecolor{BoxLightBlue}{HTML}{EAF2FF}
+\definecolor{BoxLightPurple}{HTML}{ECEBFA}
+\definecolor{BoxLightYellow}{HTML}{FDF3DE}
+\definecolor{BoxLightRed}{HTML}{FADBD8}
+
+\tcbset{
+  rounded field/.style={
+    enhanced,
+    frame hidden,
+    boxrule=0pt,
+    arc=2mm,
+    outer arc=2mm,
+    boxsep=0pt,
+    left=2.2mm,
+    right=0.8mm,
+    grow sidewards by=2.2mm,
+    top=1.5mm,
+    bottom=1.5mm,
+    before skip=0.25em,
+    after skip=0.45em,
+    varwidth upper=\linewidth,
+    coltext=BoxText,
+  },
+  rounded outer/.style={
+    enhanced,
+    breakable,
+    colback=gray!6,
+    coltext=BoxText,
+    frame hidden,
+    boxrule=0pt,
+    arc=2.5mm,
+    outer arc=2.5mm,
+    boxsep=0pt,
+    left=3mm,
+    right=3mm,
+    top=1.5mm,
+    bottom=1.5mm,
+    before skip=0.3em,
+    after skip=1.1em,
+  },
+  compact outer/.style={
+    rounded outer,
+    arc=2mm,
+    outer arc=2mm,
+    top=1mm,
+    bottom=1mm,
+    before skip=0.15em,
+    after skip=0.45em,
+    fontupper=\footnotesize\raggedright,
+  }
+}
+
+% Optional tcolorbox settings override each preset. Typography is independent
+% of color: use e.g. [fontupper=\ttfamily\small] for code in any field.
+\newtcolorbox{ColorField}[2][]{rounded field,colback=#2,#1}
+\newtcolorbox{LightGreenField}[1][]{rounded field,colback=BoxLightGreen,#1}
+\newtcolorbox{LightBlueField}[1][]{rounded field,colback=BoxLightBlue,#1}
+\newtcolorbox{LightPurpleField}[1][]{rounded field,colback=BoxLightPurple,#1}
+\newtcolorbox{LightYellowField}[1][]{rounded field,colback=BoxLightYellow,#1}
+\newtcolorbox{LightRedField}[1][]{rounded field,colback=BoxLightRed,#1}
+\newtcolorbox{outerbox}[1][]{rounded outer,#1}
+\newtcolorbox{compactouterbox}[1][]{compact outer,#1}
+
+% Match the outer box's left padding, regardless of surrounding alignment.
+\newcommand{\boxlabel}[1]{%
+  \par\needspace{3\baselineskip}%
+  \begingroup\raggedright\noindent\hspace*{3mm}%
+  {\small\bfseries\color{BoxLabelText}#1}\par\endgroup\nobreak
+}
+
+% Generic inline tag styling retained from the snippets, without a role label.
+\newcommand{\boxtag}[1]{%
+  {\small\ttfamily\color{BoxMutedText}\textless#1\textgreater}%
+}
+
+% Neutral annotations for excerpts: inline/code marks, wrapping text marks,
+% and an explicit omission marker. They do not imply correctness or meaning.
+\newcommand{\inlinehighlight}[1]{{\setlength{\fboxsep}{0pt}%
+  \colorbox{BoxLightRed}{\strut#1}}}
+\soulregister\texttt7
+\newcommand{\texthighlight}[1]{{\sethlcolor{BoxLightRed}\hl{#1}}}
+\newcommand{\boxomission}{\textcolor{BoxMutedText}{[...]}}

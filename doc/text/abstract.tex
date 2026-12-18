@@ -1,0 +1,10 @@
+% !TeX root = ../thesis.tex
+
+\section*{Abstract}
+
+Text-to-SQL translates natural-language questions into executable database queries. This work investigates how supervised fine-tuning on structured teacher trajectories affects text-to-SQL performance across different schema exploration and SQL execution capabilities. We audit and preprocess BIRD-derived annotations, use reference-derived objectives to guide larger teacher models, and assemble their reasoning and tool interactions into training conversations. A separate Qwen3.5-9B adapter is trained for each of four configurations.
+
+On the 498-question Arcwise-Plat-Full evaluation set, the fine-tuned model with the default prompt outperforms the comprehensive-prompt base model in both configurations with SQL execution. With seven-candidate execution-result voting, all-tools achieves 82.33\% versus 78.31\%, and SQL-only 84.14\% versus 80.72\%. The fine-tuned models score lower in the two configurations without SQL execution. Comprehensive instructions further improve the tool-enabled fine-tuned models, indicating that trajectory supervision does not make explicit SQL guidance redundant. These results are limited to one student backbone, a BIRD-derived evaluation set, and SQLite.
+
+\textbf{Keywords:} text-to-SQL, large language models, supervised fine-tuning,
+knowledge distillation, tool use, schema linking, execution feedback

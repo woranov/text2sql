@@ -1,6 +1,6 @@
 # Training Iterative Reasoning for LLM-Based Text-to-SQL Tasks
 
-Code, data splits, and evaluation notebooks for comparing four tool configurations (`all-tools`, `schema-only`, `sql-only`, `no-tools`) in iterative LLM-based text-to-SQL reasoning with `Qwen3.5-9B`.
+Code, data splits, evaluation notebooks, and [thesis PDF](doc/thesis.pdf) for comparing four tool configurations (`all-tools`, `schema-only`, `sql-only`, `no-tools`) in iterative LLM-based text-to-SQL reasoning with `Qwen3.5-9B`.
 
 ## Main results
 
@@ -57,6 +57,7 @@ Twelve BIRD training databases are held out for internal development (validation
 | `databases/` | BIRD SQLite databases and schema metadata (`train/` and `dev/`) |
 | `synthesis/` | Tracked `plans.jsonl` and local teacher traces / assembled corpora |
 | `notebooks/` | Training, inference, and evaluation analysis notebooks |
+| [doc/](doc/) | Anonymized LaTeX thesis source and compiled [thesis.pdf](doc/thesis.pdf) |
 
 ## Workflow
 

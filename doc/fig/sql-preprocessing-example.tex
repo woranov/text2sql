@@ -1,0 +1,86 @@
+% !TeX root = ../thesis.tex
+% Content only: the consumer owns the float environment, caption, and label.
+% SQL supplied by the author for bird-train-merged/3385.
+% Only whitespace and editorial comments have been changed for presentation.
+\begingroup
+  \singlespacing
+  \renewcommand{\small}{\fontsize{10}{12}\selectfont}
+  \renewcommand{\footnotesize}{\fontsize{10}{12}\selectfont}
+  % Match the compact Q152 and teacher-SQL figures' code/list spacing.
+  \fvset{vspace=0pt,listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+
+  \boxlabel{\strut Question}
+  \begin{compactouterbox}[unbreakable,colback=gray!6,fontupper=\small\raggedright]
+    Identify the names and positions of the players
+    who have committed the most rule violations across all seasons.
+  \end{compactouterbox}
+
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    \boxlabel{\strut Original SQL}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightGreen]
+\begin{Verbatim}[commandchars=\\\{\},fontsize=\fontsize{8.5}{10.5}\selectfont,breaklines=true,breakanywhere=false]
+SELECT p.`PlayerName`, p.`position_info`
+FROM `PlayerInfo` p
+JOIN (
+  SELECT `ELITEID`,
+    SUM(`PIM`) AS total_pim
+  FROM `SeasonStatus`
+  GROUP BY `ELITEID`
+  HAVING total_pim = (
+    SELECT MAX(total_pim)
+    FROM (
+      SELECT `ELITEID`,
+        SUM(`PIM`) AS total_pim
+      FROM `SeasonStatus`
+      GROUP BY `ELITEID`
+    ) AS PIMTotals
+  )
+) s ON p.`ELITEID` = s.`ELITEID`
+\end{Verbatim}
+    \end{compactouterbox}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    \boxlabel{\strut Refined SQL}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple]
+\begin{Verbatim}[commandchars=\\\{\},fontsize=\fontsize{8.5}{10.5}\selectfont,breaklines=true,breakanywhere=false]
+\textcolor{BoxMutedText}{-- before LLM rename: "pimtotals"}
+WITH "player_pim_totals" AS (
+  SELECT
+    SUM("SeasonStatus"."PIM") AS "total_pim"
+  FROM "SeasonStatus"
+  GROUP BY "SeasonStatus"."ELITEID"
+),
+\textcolor{BoxMutedText}{-- before LLM rename: "_u_0"}
+"max_player_pim_total" AS (
+  SELECT
+    MAX("player_pim_totals"."total_pim")
+      AS "max_total_pim"
+  FROM "player_pim_totals"
+),
+\textcolor{BoxMutedText}{-- before LLM rename: "s"}
+"season_players" AS (
+  SELECT "SeasonStatus"."ELITEID"
+  FROM "SeasonStatus"
+  CROSS JOIN "max_player_pim_total"
+  GROUP BY "SeasonStatus"."ELITEID"
+  HAVING
+    MAX(
+      "max_player_pim_total"."max_total_pim"
+    ) = SUM("SeasonStatus"."PIM")
+)
+SELECT
+  "player_info"."PlayerName",
+  "player_info"."position_info"
+\textcolor{BoxMutedText}{-- before LLM rename: "p"}
+FROM "PlayerInfo" AS "player_info"
+JOIN "season_players"
+  ON "player_info"."ELITEID"
+    = "season_players"."ELITEID"
+\end{Verbatim}
+    \end{compactouterbox}
+  \end{minipage}
+
+\par
+\endgroup

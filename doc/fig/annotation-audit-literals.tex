@@ -1,0 +1,110 @@
+% !TeX root = ../thesis.tex
+% Content only: caption and label belong to the consuming chapter.
+% Training examples: bird-train-merged/1820 and /4273.
+% Teacher candidates: all/trace_bird-train-merged_1820-e2fa677b.json and
+% all/trace_bird-train-merged_4273-0de69331.json in batch_outputs_2026-07-27.
+% Aliases are abbreviated; omissions are explicitly marked [...].
+\begingroup
+\singlespacing
+\setlength{\parskip}{4pt}
+\fontsize{10}{12}\selectfont
+\raggedright
+\fvset{vspace=0pt,breaklines=true,commandchars=\\\{\},
+    fontsize=\fontsize{9}{10.5}\selectfont,
+    listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+
+\noindent\rule{\linewidth}{0.5pt}\par\smallskip
+\textbf{(a) A refinement-induced case-matching error}\par
+\textbf{Question.} What are the different ways the name of the author, Randall Davis, is written on their papers? Exclude \enquote{Randall Davis} in your result.
+\par\textbf{Data context.} \texttt{PaperAuthor.Name} records names as written on papers. For this author, the stored values include \texttt{Randall Davis} and \inlinehighlight{\texttt{RANDALL DAVIS}}.
+
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{Reference after first audit}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightBlue,
+        equal height group=audit-name-sql]
+\begin{Verbatim}
+SELECT DISTINCT pa.Name
+FROM PaperAuthor AS pa
+JOIN Author AS a
+  ON a.Id = pa.AuthorId
+  AND LOWER(a.Name) =
+      LOWER('Randall Davis')
+WHERE \inlinehighlight{LOWER(pa.Name) <>}
+      \inlinehighlight{LOWER('Randall Davis')};
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{Teacher query}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple,
+        equal height group=audit-name-sql]
+\begin{Verbatim}
+SELECT DISTINCT pa.Name
+FROM PaperAuthor AS pa
+JOIN Author AS a
+  ON a.Id = pa.AuthorId
+WHERE a.Name = 'Randall Davis'
+  AND \inlinehighlight{pa.Name <> 'Randall Davis'}
+ORDER BY pa.Name;
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\par
+The refined reference excludes both spellings; the teacher query retains \texttt{RANDALL DAVIS}.
+
+\medskip
+\textbf{(b) Following an evidence-defined category}\par
+\textbf{Question excerpt.} Find the longest ride on foggy day. What were the mean visibility, mean wind speed, and weather event during that ride? \texttt{[...]}\par
+\textbf{Evidence excerpt.} Foggy day refers to \inlinehighlight{\texttt{events LIKE 'fog'}}.
+\par\textbf{Data context.} \texttt{weather.events} contains both \texttt{Fog} and \texttt{Fog-Rain}.
+
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{Reference excerpt}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightBlue,
+        equal height group=audit-fog-sql]
+\begin{Verbatim}
+SELECT
+  w.mean_visibility_miles,
+  w.mean_wind_speed_mph,
+  w.events,
+  [...]
+FROM trip AS t
+JOIN weather AS w
+  ON t.zip_code = w.zip_code
+  AND w.date = [...]
+  AND \inlinehighlight{w.events LIKE 'Fog'}
+[...]
+ORDER BY t.duration DESC
+LIMIT 1;
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{Broader teacher query excerpt}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple,
+        equal height group=audit-fog-sql]
+\begin{Verbatim}
+SELECT
+  w.mean_visibility_miles,
+  w.mean_wind_speed_mph,
+  w.events,
+  [...]
+FROM trip AS t
+JOIN weather AS w
+  ON w.date = [...]
+  AND w.zip_code =
+      CAST(t.zip_code AS TEXT)
+[...]
+WHERE \inlinehighlight{w.events LIKE '%Fog%'}
+ORDER BY t.duration DESC
+LIMIT 1;
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\par
+The reference matches \texttt{Fog} only; the teacher query also matches \texttt{Fog-Rain}.
+\par
+\smallskip\noindent\rule{\linewidth}{0.5pt}\par
+\endgroup

@@ -1,0 +1,20 @@
+% !TeX root = ../thesis.tex
+
+\chapter{Introduction}
+
+Relational databases hold information needed to answer many analytical questions. Text-to-SQL aims to make that information accessible by translating natural-language questions into executable SQL queries \citep{li_can_2023}. A correct query must refer to the appropriate tables, columns, and stored values and express the intended calculation \citep{shen_study_2025}. For example, a join can produce multiple rows for one entity, so counting those rows may give a plausible but incorrect answer.
+
+Identifying the relevant information requires interpreting both the database schema and its contents. Column names may be unclear, and a value mentioned in the question may be stored in a different form \citep{li_can_2023,talaei_chess_2024}. A large language model can dynamically explore schema details while solving a question and execute SQL to obtain feedback in the form of results or errors. Several text-to-SQL systems organize such activities into stages for selecting relevant information, generating SQL, and revising candidate queries \citep{talaei_chess_2024}.
+
+Another approach is to teach a model through examples of the reasoning and actions used to solve a question. Supervised demonstrations can contain a written reasoning process as well as the final SQL \citep{thaker_knowledge_2026}. They can also show interactions in which a model executes queries, observes the results, and continues reasoning \citep{hua_sql-trail_2026,jian_trust-sql_2026}. This work compares such trajectory supervision with prompting the same base model to follow explicit SQL rules.
+
+Constructing the demonstrations is a central part of this work. A question paired with a reference query supplies an answer, but does not by itself describe how to explore the database or arrive at that query. Furthermore, mistakes in questions, supporting evidence, or reference SQL can affect both the generation and assessment of training examples. For example, an incorrect reference query can cause a correct teacher-generated query to be rejected when their execution results are compared. Prior work on text-to-SQL data quality illustrates the importance of inspecting such annotations \citep{zhu_revisql_2026,jin_pervasive_2026}. We audit the source annotations and preprocess the reference SQL before using reference-derived objectives to guide larger teacher models. Their reasoning and interactions are assembled into trajectories for supervised fine-tuning of a smaller model, without a subsequent reinforcement-learning stage.
+
+This work addresses the following research question:
+
+\begin{quote}
+How does supervised fine-tuning on structured teacher trajectories affect Text-to-SQL performance across different combinations of dynamic schema exploration and execution feedback?
+\end{quote}
+
+Four configurations combine dynamic schema exploration and execution feedback in different ways. The model either receives a detailed schema upfront or starts with a compact schema and retrieves details as needed. The latter can reduce the initial context needed for large schemas, but requires the model to find the information it needs during generation. When SQL execution is enabled, the model can also use query results or errors while constructing its answer. A separate Qwen3.5-9B model is fine-tuned for each configuration. The primary comparison evaluates the fine-tuned model with a concise default prompt against the same base model given more comprehensive SQL instructions. Within each configuration, both receive the same schema context and tool access. Evaluation uses Arcwise-Plat-Full, a human-audited set of 498 questions from the BIRD development split \citep{jin_pervasive_2026,zhu_revisql_2026}. Error categories and selected trajectories are examined to help interpret the results and the behaviour exhibited by the models.
+

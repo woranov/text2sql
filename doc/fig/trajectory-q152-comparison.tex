@@ -1,0 +1,150 @@
+% !TeX root = ../thesis.tex
+% Content only: the consumer owns the float environment, caption, and label.
+% Ported from doc/snippets/items/trajectory-q152-comparison.tex; excerpt content retained.
+% Verbatim excerpts from selected vote@7 trajectories, all-tools, Q152.
+% Source: tmp/q152_dump_source.json; base/comprehensive candidate 0,
+% v17-clean-canonical/default candidate 1. Assistant turns count from one.
+% [Evidence] is an editorial label, absent from the inference prompt.
+% SQL whitespace is reflowed to fit; omitted spans are marked [...].
+\begingroup
+  % Preserve the snippets' 10pt footnote text despite the main template's alias.
+  \renewcommand{\footnotesize}{\fontsize{10}{12}\selectfont}
+  \singlespacing
+  \renewcommand{\baselinestretch}{1}\footnotesize
+  % Keep code adjacent to its label; do not inherit list/paragraph spacing.
+  \fvset{vspace=0pt,listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+  \renewcommand{\boxlabel}[1]{%
+    \par\begingroup\raggedright\noindent\hspace*{3mm}%
+    {\footnotesize\bfseries\color{BoxLabelText}#1}\par\endgroup\nobreak
+  }
+  \boxlabel{User (Q152)}
+  \begin{tcolorbox}[enhanced,frame hidden,colback=BoxLightGreen,
+    boxsep=0pt,left=3mm,right=3mm,top=1.5mm,bottom=1.5mm]
+    \small
+    What is the average number of crimes committed in 1995
+    in districts where the number exceeds 4000 and the district has accounts
+    that are opened starting from the year 1997?
+    \par\medskip
+    \footnotesize\raggedright
+    {\bfseries\color{BoxLabelText}[Evidence]}     A15 stands for the number of crimes commited in 1995.
+  \end{tcolorbox}
+
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries Base / Comprehensive\par\smallskip}
+          \boxlabel{Assistant (3)}
+      \begin{compactouterbox}[unbreakable]
+\boxomission{} Now I need to:\par
+      1. Find districts where A15 > 4000\par
+      2. \texthighlight{Find districts that have at least one account with date >= '1997-01-01'}\par
+      3. \texthighlight{Calculate the average A15 for districts that meet both conditions}\par
+      Let me write the SQL query:
+
+      \medskip
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT AVG(d.A15) as avg_crimes_1995
+  FROM district d
+  WHERE d.A15 > 4000
+    AND \inlinehighlight{EXISTS} (
+      SELECT 1
+      FROM account a
+      WHERE a.district_id = d.district_id
+      AND a.date >= '1997-01-01'
+    )
+)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Tool}
+      \begin{compactouterbox}[unbreakable]
+{\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+Showing 1 out of 1 total rows
+(9675.038461538461,)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Assistant (4)}
+      \begin{compactouterbox}[unbreakable]
+\boxomission{} Let me verify this is correct by checking the logic:\par
+      \boxomission{}\par
+      - \texthighlight{We're using EXISTS to check if the district has at least one account
+      with date >= '1997-01-01'}\par
+      - \texthighlight{We're calculating the AVG of A15 for those qualifying districts}\par
+      \boxomission{}
+
+      \medskip
+      \end{compactouterbox}
+      \boxlabel{Assistant (5)}
+      \begin{compactouterbox}[unbreakable]
+Good, there are 26 districts that meet both conditions. The query is
+      working correctly. \boxomission{}
+    \end{compactouterbox}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries Fine-tuned / Default\par\smallskip}
+          \boxlabel{Assistant (7)}
+      \begin{compactouterbox}[unbreakable]
+\boxomission{} I need to:\par
+      - Join district and account tables\par
+      - Filter for A15 > 4000\par
+      - Filter for accounts with date >= '1997-01-01'\par
+      - Calculate AVG(A15) for the qualifying districts\par
+      Let me draft and test this query.
+
+      \medskip
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT
+    AVG("d"."A15") AS avg_crimes
+  FROM "district" AS "d"
+  \inlinehighlight{JOIN "account" AS "a"}
+    ON "d"."district_id" = "a"."district_id"
+  WHERE
+    "d"."A15" > 4000
+    AND "a"."date" >= '1997-01-01'
+)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Tool}
+      \begin{compactouterbox}[unbreakable]
+{\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+Showing 1 out of 1 total rows
+(29670.44951923077,)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Assistant (8)}
+      \begin{compactouterbox}[unbreakable]
+\boxomission{} Actually, wait - \texthighlight{let me reconsider}. If a district has multiple
+      accounts from 1997 onwards, the \texthighlight{AVG will count A15 multiple times}
+      (once per qualifying account). \texthighlight{This is actually the correct behavior}
+      since we want the average across all qualifying district-account
+      combinations. \boxomission{}
+
+      \medskip
+      \end{compactouterbox}
+      \boxlabel{Assistant (10)}
+      \begin{compactouterbox}[unbreakable]
+So we have 26 qualifying districts, and 416 total rows
+      (district-account combinations) that qualify. The average is
+      29670.45. \boxomission{}
+
+      \medskip
+      \end{compactouterbox}
+      \boxlabel{Assistant (11)}
+      \begin{compactouterbox}[unbreakable]
+Let me verify: 12342907 / 416 = 29670.45... Yes, this matches the
+      average we got earlier.\par
+      \texthighlight{The query is working correctly.} \boxomission{}
+    \end{compactouterbox}
+  \end{minipage}
+
+\par
+\endgroup

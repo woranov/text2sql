@@ -1,0 +1,12 @@
+% Generated from the selected saved evaluation trajectory.
+\boxlabel{Initial schema (excerpt)}
+\begin{outerbox}[fontupper=\fontsize{9.3}{11}\selectfont\raggedright]
+\#\# Table: account\par
+- account\_id [INTEGER] the id of the account | Samples: 1, 10, 2\par
+- district\_id [INTEGER] location of branch | Samples: 1, 10, 2\par
+- frequency [TEXT] frequency of the acount | Samples: 'POPLATEK MESICNE', 'POPLATEK PO OBRATU', 'POPLATEK TYDNE'\par
+- date [DATE] the creation date of the account. in the form YYMMDD | Samples: '1993-01-01', '1993-01-02', '1993-01-03'\par
+PK: account\_id\par
+FKs: (account.district\_id) -> (district.district\_id)\par
+[... other tables omitted ...]\par
+\end{outerbox}

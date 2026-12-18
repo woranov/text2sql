@@ -1,0 +1,17 @@
+% Generated from the selected saved evaluation trajectory.
+\boxlabel{User}
+\begin{outerbox}[fontupper=\fontsize{9.3}{11}\selectfont\raggedright]
+Database Engine: SQLite\par
+\smallskip
+Database Schema:\par
+\#\# Tables\par
+- Player\_Attributes(id [PK], player\_fifa\_api\_id [FK], player\_api\_id [FK], date, overall\_rating, potential, preferred\_foot, attacking\_work\_rate, defensive\_work\_rate, crossing, finishing, heading\_accuracy, short\_passing, volleys, dribbling, curve, free\_kick\_accuracy, long\_passing, ball\_control, acceleration, sprint\_speed, agility, reactions, balance, shot\_power, jumping, stamina, strength, long\_shots, aggression, interceptions, positioning, vision, penalties, marking, standing\_tackle, sliding\_tackle, gk\_diving, gk\_handling, gk\_kicking, gk\_positioning, gk\_reflexes)\par
+- Player(id [PK], player\_api\_id, player\_name, player\_fifa\_api\_id, birthday, height, weight)\par
+[... other tables omitted ...]\par
+\smallskip
+Question:\par
+Calculate the percentage of players who prefer the left foot at least once across all available season records and were born between 1987 and 1992.\par
+players who prefer left foot refers to preferred\_foot = 'left'; percentage of players who prefer left foot = DIVIDE(MULTIPLY((SUM(preferred\_foot = 'left'), 100)), COUNT(player\_fifa\_api\_id)); born between 1987 and 1992 refers to YEAR(birthday) BETWEEN '1987' AND '1992';\par
+\smallskip
+Think step by step.\par
+\end{outerbox}

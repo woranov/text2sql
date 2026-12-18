@@ -35,6 +35,5 @@ tmp/
 *.log
 .env
 
-# Thesis materials
-/doc/
+# Local notes
 /notes/

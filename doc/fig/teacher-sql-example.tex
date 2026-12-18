@@ -1,0 +1,77 @@
+% !TeX root = ../thesis.tex
+% Content only: the consumer owns the float environment, caption, and label.
+% Teacher SQL and reasoning excerpts supplied by the author for
+% bird-train-merged/3385.
+% Both SQL listings are reproduced unchanged.
+\begingroup
+  \singlespacing
+  \renewcommand{\small}{\fontsize{10}{12}\selectfont}
+  \renewcommand{\footnotesize}{\fontsize{10}{12}\selectfont}
+  % Match the compact Q152 comparison's code/list spacing.
+  \fvset{vspace=0pt,listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries\color{black}\strut Objective 1/2\par\smallskip}
+    \boxlabel{\strut Teacher reasoning}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightYellow]
+      The query executed successfully and returned results showing players
+      with their total penalty minutes (violations) across all seasons.
+      \boxomission{}
+    \end{compactouterbox}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple]
+\begin{Verbatim}[fontsize=\fontsize{8.5}{10.5}\selectfont,breaklines=true,breakanywhere=false]
+SELECT
+  "pi"."PlayerName",
+  "pi"."position_info",
+  SUM("ss"."PIM") AS "total_violations"
+FROM "SeasonStatus" AS "ss"
+JOIN "PlayerInfo" AS "pi"
+  ON "ss"."ELITEID" = "pi"."ELITEID"
+GROUP BY
+  "ss"."ELITEID"
+ORDER BY
+  "total_violations" DESC
+\end{Verbatim}
+    \end{compactouterbox}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries\color{black}\strut Final SQL\par\smallskip}
+    \boxlabel{\strut Teacher reasoning}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightYellow]
+      \boxomission{} The query uses a CTE to aggregate penalty minutes by player,
+      then filters for those matching the maximum total. It returns only
+      \texttt{PlayerName} and \texttt{position\_info} as requested, handling
+      potential ties correctly.
+    \end{compactouterbox}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple]
+\begin{Verbatim}[fontsize=\fontsize{8.5}{10.5}\selectfont,breaklines=true,breakanywhere=false]
+WITH "player_violations" AS (
+  SELECT
+    "pi"."ELITEID",
+    "pi"."PlayerName",
+    "pi"."position_info",
+    SUM("ss"."PIM") AS "total_violations"
+  FROM "SeasonStatus" AS "ss"
+  JOIN "PlayerInfo" AS "pi"
+    ON "ss"."ELITEID" = "pi"."ELITEID"
+  GROUP BY
+    "ss"."ELITEID"
+)
+SELECT
+  "PlayerName",
+  "position_info"
+FROM "player_violations"
+WHERE
+  "total_violations" = (
+    SELECT
+      MAX("total_violations")
+    FROM "player_violations"
+  )
+\end{Verbatim}
+    \end{compactouterbox}
+  \end{minipage}
+
+\par
+\endgroup

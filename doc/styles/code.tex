@@ -1,0 +1,30 @@
+% Straight ASCII apostrophes in inline code; prose quotations are unaffected.
+\usepackage{textcomp}
+\usepackage{listings}
+\lstdefinestyle{thesis-prompt}{
+  basicstyle=\ttfamily\fontsize{9}{11}\selectfont,
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  frame=single,
+  framesep=5pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  upquote=true
+}
+\NewCommandCopy{\thesisOriginalTexttt}{\texttt}
+\ExplSyntaxOn
+\cs_new_protected:Npn \thesis_straight_code_quotes:n #1
+  {
+    \group_begin:
+    \tl_set:Nn \l_tmpa_tl {#1}
+    \tl_replace_all:Nnn \l_tmpa_tl {'} {\textquotesingle}
+    \tl_use:N \l_tmpa_tl
+    \group_end:
+  }
+\RenewDocumentCommand{\texttt}{m}
+  {\thesisOriginalTexttt{\thesis_straight_code_quotes:n {#1}}}
+\ExplSyntaxOff
+\pdfstringdefDisableCommands{\def\texttt#1{#1}}

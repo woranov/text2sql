@@ -1,0 +1,175 @@
+% !TeX root = ../thesis.tex
+% Content only: the consumer owns the float environment, caption, and label.
+% Ported from doc/snippets/items/trajectory-q1037-comparison.tex; excerpt content retained.
+% Verbatim excerpts from selected vote@7 trajectories, all-tools, Q1037.
+% Source runs: base-model comprehensive candidate 0; v17-clean-canonical
+% default candidate 1. Turn numbers count assistant messages from one.
+% [Evidence] is an editorial label, absent from the inference prompt.
+% SQL whitespace is reflowed to fit; every omitted span is marked [...].
+\begingroup
+  % Preserve the snippets' 10pt footnote text despite the main template's alias.
+  \renewcommand{\footnotesize}{\fontsize{10}{12}\selectfont}
+  \singlespacing
+  \renewcommand{\baselinestretch}{1}\footnotesize
+  % Keep code adjacent to its label; do not inherit list/paragraph spacing.
+  \fvset{vspace=0pt,listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+  \renewcommand{\boxlabel}[1]{%
+    \par\begingroup\raggedright\noindent\hspace*{3mm}%
+    {\footnotesize\bfseries\color{BoxLabelText}#1}\par\endgroup\nobreak
+  }
+  \boxlabel{User (Q1037)}
+  \begin{tcolorbox}[enhanced,frame hidden,colback=BoxLightGreen,
+    boxsep=0pt,left=3mm,right=3mm,top=1.5mm,bottom=1.5mm]
+    \small
+    Calculate the percentage of players who prefer the left
+    foot at least once across all available season records and were born
+    between 1987 and 1992.
+    \par\medskip
+    \footnotesize\raggedright
+    {\bfseries\color{BoxLabelText}[Evidence]}     players who prefer left foot refers to
+    \texttt{preferred\_foot = 'left'}; percentage of players who prefer left
+    foot =\texttt{
+% \begin{Verbatim}[commandchars=\\\{\}]
+DIVIDE(MULTIPLY((SUM(preferred\_foot = 'left'), 100)),
+       COUNT(player\_fifa\_api\_id));
+% \end{Verbatim}
+    }
+    born between 1987 and 1992 refers to
+    \texttt{YEAR(birthday) BETWEEN '1987' AND '1992'};
+  \end{tcolorbox}
+
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries Base / Comprehensive\par\smallskip}
+          \boxlabel{Assistant (3)}
+      \begin{compactouterbox}[unbreakable]
+Now I understand the schema. I need to:\par
+      \boxomission{}\par
+      3. \texthighlight{Count how many records have \texttt{preferred\_foot = 'left'}}\par
+      4. \texthighlight{Count total records}\par
+      \boxomission{}
+
+      \medskip
+      \end{compactouterbox}
+      \boxlabel{Assistant (6)}
+      \begin{compactouterbox}[unbreakable]
+The query returns the same result. Let me also verify that I'm counting
+      correctly by checking the counts:
+
+      \medskip
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT
+    \inlinehighlight{COUNT(*)} AS total_records,
+    \inlinehighlight{SUM(CASE}
+      WHEN pa.preferred_foot = 'left'
+      THEN 1 ELSE 0 END)
+      AS left_foot_records
+  \boxomission
+)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Tool}
+      \begin{compactouterbox}[unbreakable]
+{\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+Showing 1 out of 1 total rows
+(78447, 19272)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Assistant (7)}
+      \begin{compactouterbox}[unbreakable]
+Let me verify: 19272 / 78447 * 100 = 24.5669... which matches the
+      percentage.\par
+      \texthighlight{The query is correct.} Let me finalize it:\par
+      \boxomission{}
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+<answer>
+SELECT
+  CAST(\inlinehighlight{SUM(CASE}
+    WHEN pa.preferred_foot = 'left'
+    THEN 1 ELSE 0 END) AS REAL)
+    * 100 / \inlinehighlight{COUNT(*)} AS percentage
+\boxomission
+</answer>
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries Fine-tuned / Default\par\smallskip}
+          \boxlabel{Assistant (6)}
+      \begin{compactouterbox}[unbreakable]
+\boxomission{} But to be safe, \texthighlight{let me check if there are multiple records per
+      player} in \texttt{Player\_Attributes} table.\par
+
+      \medskip
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT
+    player_api_id,
+    COUNT(*) as record_count
+  FROM Player_Attributes
+  GROUP BY player_api_id
+  HAVING COUNT(*) > 1
+  LIMIT 10
+)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Tool}
+      \begin{compactouterbox}[unbreakable]
+{\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+Showing 10 out of 10 total rows
+(2625, 14)
+(2752, 21)
+\boxomission
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Assistant (7)}
+      \begin{compactouterbox}[unbreakable]
+There are multiple records per player in \texttt{Player\_Attributes}
+      table. \boxomission{} \texthighlight{I should count unique players who have at least one record
+      with \texttt{preferred\_foot = 'left'}.} \boxomission{}\par
+      \end{compactouterbox}
+      \boxlabel{Assistant (8)}
+      \begin{compactouterbox}[unbreakable]
+      \boxomission{}\par
+
+      \medskip
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT
+    (\inlinehighlight{COUNT(DISTINCT} CASE
+      WHEN pa.preferred_foot = 'left'
+      THEN \inlinehighlight{p.player_api_id} END)
+      * 100.0)
+      / \inlinehighlight{COUNT(DISTINCT p.player_api_id)}
+      as percentage
+  \boxomission
+)
+\end{Verbatim}
+      }
+      \end{compactouterbox}
+      \boxlabel{Tool}
+      \begin{compactouterbox}[unbreakable]
+{\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+Showing 1 out of 1 total rows
+(28.868144690781797,)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+  \end{minipage}
+
+\par
+\endgroup

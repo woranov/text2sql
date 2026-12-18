@@ -1,0 +1,312 @@
+% !TeX root = ../thesis.tex
+
+\chapter{Background and Related Work}
+
+\section{Text-to-SQL}
+\subsection{Task Definition}
+
+\begin{figure}[b]
+    \centering
+    \includegraphics{fig/text-to-sql-elements.drawio-v2.pdf}
+    \caption[Core elements of the Text-to-SQL task.]{%
+        Core elements of the Text-to-SQL task including a simple example from a \enquote{sales} question in the BIRD dataset \citep{li_can_2023}.
+    }
+    \label{fig:text-to-sql}
+\end{figure}
+
+Text-to-SQL is the task of translating a natural-language question into a functioning SQL query retrieving the desired output from a database. \citet{li_can_2023} formulate it as the conversion of a question into a SQL query given a database represented as a collection of tables with associated columns as well as some optional supporting evidence as external knowledge. It can clarify domain-specific concepts, calculations, or explain synonyms and how information is encoded as specific values in the database \citep{li_can_2023}.
+
+\autoref{fig:text-to-sql} illustrates these core elements of the task with a simple example including the resulting SQL query. The question asks for the names of free gifts. Product names and prices are stored in the \texttt{Products} table. The evidence establishes that \enquote{free gifts} refer to products with a price of zero. The query therefore selects the \texttt{Name} column and applies the filter \texttt{Price} = 0.
+% As mere column and table names are often insufficient to corrrectly answer a question, external knowledge is often required to understand domain specifics (e.g., business indicators), synonyms, encoded values (e.g., \enquote{M} for male), and more \citep{li_can_2023}.
+
+More complex questions may require joins over multiple tables. Unfamiliar column names and encoded values can complicate interpretation \citep{katsogiannis-meimarakis_-depth_2026}, as can numbers stored as text \citep{shen_study_2025}. Translating these questions requires connecting the question's keywords to the relevant schema elements and database values.
+
+
+\begin{wrapfigure}[25]{R}{0.51\textwidth}
+    \vspace{-4ex}
+    \centering
+    % \includegraphics[width=\linewidth]{fig/linking-example.drawio.pdf}
+    \includegraphics{fig/linking-example.drawio.pdf}
+    \caption[Schema and Value Linking Example]{\small Example of schema and value linking \citep{katsogiannis-meimarakis_-depth_2026}. Required tables, columns and values highlighted green; relevant question keywords highlighted blue.}
+    \label{fig:linking-example}
+\end{wrapfigure}
+
+\subsection{Schema and Value Linking}
+% ...
+% \textbf{Schema linking} describes the task of identifying the relevant database elements which are needed to construct an SQL query answering the given question \citep{katsogiannis-meimarakis_-depth_2026}. These elements not only include direct columns and tables semantically matching parts of the question, but must also include any additional tables and columns required to create joins between the tables. \autoref{fig:linking-example} shows an example where \enquote{Concert} and its foreign-key columns are indirectly required to join \enquote{Singer} and \enquote{Stadium} tables.
+\textbf{Schema linking} identifies all tables and columns needed to answer a given question \citep{katsogiannis-meimarakis_-depth_2026}. In \autoref{fig:linking-example}, the question asks how many French singers performed at the Wembley Stadium. The \texttt{Singer} table contains the singers and their citizenship, while the \texttt{Stadium} table contains stadium names. These tables alone are not sufficient to establish which singers performed where. The \texttt{Concert} table connects them through \texttt{Singer\_ID} and \texttt{Stadium\_ID}. Schema linking must therefore not only identify the \texttt{Singer} and \texttt{Stadium} tables for the main entities, but also the tables needed to join them.
+
+% While early approaches to schema linking relied on directly matching question keywords to table and colun names, this is often insufficient. More common approaches use schema pruning and LLM-based column and table selection to identify the relevant schema elements.
+
+% Identifying relevant elements before or during SQL generation provides two major practical advantages \citep{katsogiannis-meimarakis_-depth_2026}. First, it reduces the cognitive load of the SQL-generating model by filtering out irrelevant tables, allowing the model to focus entirely on query construction. Second, it reduces context length and execution time, which is essential when querying large databases whose schemas might otherwise exceed or overcrowd the model's context window.
+
+% However, how methods balance the filtering while preventing the risk of mistakingly omitting required schema elements varies across approaches. Methodologies vary widely, spanning from explicit static pre-filtering, no pruning with implicit full-context reasoning, to dynamic, tool-based retrieval.
+
+
+\textbf{Value linking} identifies the stored values to use in the SQL query. In the same example, \autoref{fig:linking-example}, the ask for \enquote{French singers} leads to the condition \texttt{Singer.Citizenship = 'French'}, while \enquote{Wembley Stadium} refers to\linebreak \texttt{Stadium.Name = 'Wembley'}. A question may use a name or expression that differs from the stored value in the database column. Database contents and supporting evidence help clarify which stored representation the query should use \citep{li_can_2023}.
+
+
+Early schema linking approaches compared question keywords and sequences with table and column names \citep{katsogiannis-meimarakis_-depth_2026}. These matches are useful when the question uses the same terminology as the database schema. They can however miss synonyms and schema elements that are not mentioned directly including foreign keys needed to join tables. Later methods use trained relevance models or prompt LLMs to identify required tables and columns using question and schema information \citep{katsogiannis-meimarakis_-depth_2026}.
+
+\paragraph{Schema Context and Selection.} One way to make schema information available to the model is to include the entire schema in the model's prompt. The model then identifies the relevant tables and columns during SQL generation. This avoids a separate selection step, but requires enough space in the context window for the full schema. \citet{maamari_death_2024} compare this approach with schema filtering, given schemas that fit within the model's context window. Their proposed pipeline supplies the full schema rather than filtering it. CHESS \citep{talaei_chess_2024} similarly omits its schema-selection agent in its high-compute BIRD experiments with Gemini-1.5-pro, but includes it when evaluating larger schemas and in its lower-budget configuration.
+
+Alternatively, a separate step can select a smaller schema subset before SQL generation. This schema pruning reduces the amount of information the model must process. CodeS \citep{li_codes_2024} trains a relevance classifier to score tables and columns using the question, and then supplies the top ranking items to the SQL generator. CHESS \citep{talaei_chess_2024} prompts an LLM via a multi-stage framework: the LLM individually classifies columns as potentially relevant, then selects tables and columns using the full remaining selected schema elements as context.
+
+A draft SQL query can also be used for schema selection, even when the SQL query is not yet correct. DeepEye-SQL \citep{li_deepeye-sql_2026} generates preliminary SQL queries using the full schema and extracts their table and column references. The goal is to identify relevant schema elements through an attempted query, which may reveal elements that could otherwise be missed when just relying on direct schema selection such as foreign keys. The selected schema elements are then combined with the output of direct LLM-based schema selection as well as columns selected by value-based selection. The final schema subset is then supplied to the SQL generator.
+
+Schema information can also be acquired via agentic tool interactions. AutoLink \citep{wang_autolink_2026} starts with table names and an initial subset of retrieved columns. The model chooses actions that execute exploratory SQL queries against the schema metadata or search for additional columns using a semantic search query. Returned schema details include data types, keys, and sample values. The model can attempt a query to test whether the acquired schema is sufficient, and retrieve additional schema information if needed. The explicitly selected schema is then supplied to the SQL generation step.
+
+APEX-SQL \citep{cao_apex-sql_2026} uses exploratory SQL queries to check proposed roles of columns against their stored values before choosing the schema for generation. TRUST-SQL \citep{jian_trust-sql_2026} starts without a supplied schema and discovers the schema via a metadata querying tool. In SQLite, this can involve querying the \texttt{sqlite\_master} catalog table to obtain table and column definitions. The model explicitly lists the schema elements it intends to use before proceeding to SQL generation.
+
+Schema pruning creates a trade-off between shorter, focused schema information in model context with the risk of omitting relevant and required schema information. Selection quality is often measured using \textit{precision}, the fraction of selected elements that are actually required, and \textit{recall}, the fraction of required elements that were selected \citep{katsogiannis-meimarakis_-depth_2026}. For example, in \autoref{fig:linking-example}, omitting \texttt{Concert} columns while selecting relevant columns in \texttt{Singer} and \texttt{Stadium} would leave the model with insufficient information to construct a correct SQL query (precision of 1.0 but recall < 1.0).
+
+The effect on generated SQL accuracy also depends on the model. \citet{maamari_death_2024} find that some models tolerate irrelevant columns well enough that schema pruning can reduce accuracy when it excludes required columns. For other models, some pruning methods improve accuracy.
+
+\paragraph{Value Retrieval.} To determine values to use in the SQL query for filter conditions, dedicated retrievers search the stored database contents and supply relevant matches to the model. CodeS \citep{li_codes_2024} first uses an index to fetch a shortlist of candidate values, then compares them more closely with the text to identify the most relevant values.
+
+CHESS \citep{talaei_chess_2024} builds a hashing-based similarity index over distinct database values. Its hash function makes similar values more likely to fall into the same lookup buckets. Keywords extracted from the question retrieve a candidate shortlist which is then refined using semantic and textual similarity. This concentrates the more expensive comparisons on a small candidate set, while allowing matches when a question term differs from the stored wording or spelling.
+
+DeepEye-SQL \citep{li_deepeye-sql_2026} also retrieves values by similarity in meaning, allowing matches beyond shared wording. It builds separate similarity indices from the distinct values of selected text columns, excluding identifier-like fields such as UUIDs. Its retrieved values can additionally help identify the relevant column when column names are ambiguous. Such index-based retrieval requires extracting and indexing candidate values in advance. If the underlying values change, the index needs to be updated to reflect the current database contents.
+
+An alternative is to discover values on demand by executing exploratory SQL against the current database contents, without requiring a separate precomputed value-retrieval index. A \texttt{SELECT DISTINCT} query can reveal the values present in a column, while a \texttt{LIKE} condition can search for a partial name or other textual pattern. DSR-SQL \citep{hao_text--sql_2025} uses such searches to find stored representations of question terms, revising its searches in response to the returned results. TRUST-SQL \citep{jian_trust-sql_2026} likewise probes column values before constructing its final filter conditions. Here, the model acquires value information while solving the question, rather than receiving only the matches selected by an earlier retrieval step.
+
+% End wrapping before the following subsection.
+% \WFclear
+
+\subsection{Correctness and Benchmark Settings}
+\label{sec:execution-accuracy}
+
+\textbf{Execution Accuracy (EX)} is the main correctness metric in BIRD \citep{li_can_2023}. It measures the percentage of questions for which the generated query returns the same result as the reference query when both are executed on the given database \citep{li_can_2023}. The definition of result equivalence depends on the benchmark. BIRD compares sets of returned rows, so row order and duplicate rows do not affect the score, while column order is preserved\footnote{\url{https://github.com/bird-bench/mini_dev/blob/main/evaluation/evaluation_ex.py}}.
+
+\citet{shen_study_2025} distinguish syntax and schema errors, which generally prevent execution, from errors in executable queries, such as incorrect conditions, aggregation, or counting the wrong objects.
+
+Unlike EX, Spider's \textbf{Exact Match (EM)} compares parsed SQL components, such as selected columns and conditions, rather than execution results\footnote{\url{https://github.com/taoyds/spider}}. Differently structured queries can therefore produce the same answer without matching under EM.
+
+Two queries can also return the same result on the evaluated database despite implementing different logic. SQLDriller addresses this problem by constructing small database instances on which candidate queries produce different results, then checking those results against an LLM's answer to the question on each constructed database \citep{yang_automated_2025}. This tests whether an apparent match persists when the data changes, exposing errors that agreement on the original database can miss.
+
+Benchmarks also differ in the information and work required to answer a question. BIRD emphasizes large database contents, noisy value representations, and supporting evidence for interpreting values and domain-specific conditions \citep{li_can_2023}. Spider~2.0's SQL-output variants cover enterprise-style databases with large schemas and accompanying documentation: Spider~2.0-Lite includes tasks across multiple database systems and SQL dialects, while Spider~2.0-Snow uses Snowflake exclusively \citep{lei_spider_2025}. Their execution-based evaluation focuses on the required answer columns and can accept additional output columns, illustrating another benchmark-specific definition of result equivalence \citep{lei_spider_2025}.
+
+\section{Inference-Time Text-to-SQL Methods}
+
+\subsection{Prompting}
+
+Prompting specifies a task through the model's input rather than through changes to its parameters. The model uses the supplied context to produce its response, the basic setting of \textbf{in-context learning (ICL)} \citep{brown_language_2020}. \emph{Zero-shot} prompting provides instructions without solved examples; \emph{few-shot} prompting adds demonstrations of the desired responses. In text-to-SQL, the input supplies the question and database context, with examples included where the method uses them.
+
+A prompt can also encourage the model to explain intermediate steps before giving its answer. \textbf{Chain-of-thought (CoT) prompting} supplies demonstrations containing reasoning steps as well as final answers \citep{wei_chain--thought_2022}. Zero-shot-CoT elicits this behaviour through an instruction such as \enquote{Let's think step by step}, without providing worked reasoning examples \citep{kojima_large_2022}. In a text-to-SQL response, intermediate reasoning can explain choices such as which tables to join before presenting the SQL query.
+
+Reasoning traces can also be learned during training. Arctic-Text2SQL-R1 provides a text-to-SQL example: it trains models using query execution correctness as a reward and generates reasoning before the SQL answer \citep{yao_arctic-text2sql-r1_2026}. Reasoning at inference time can therefore reflect both the instructions in the prompt and behaviour learned during earlier training.
+
+\emph{Decomposition} gives the reasoning process an explicit sequence of subproblems. Least-to-most prompting first asks the model to break a complex problem into simpler questions, then solves them in order, supplying earlier answers when solving later subproblems \citep{zhou_least--most_2023}.
+
+Reasoning can also be interleaved with actions that obtain information from an external environment. In its original prompting setup, \textbf{ReAct} uses few-shot examples containing reasoning, actions, and observations to elicit this behaviour. The model uses observations to update its plan, address unexpected results, and choose subsequent actions \citep{yao_react_2023}. In text-to-SQL, DSR-SQL uses exploratory queries to obtain information needed for query construction and revises its approach using execution results \citep{hao_text--sql_2025}. These reasoning and information-gathering steps can be scheduled by a fixed workflow or chosen by the model during an interaction.
+
+\subsection{Workflows and Agentic Interaction}
+
+A \textbf{staged pipeline} divides question answering into defined steps, such as selecting schema information, generating candidate SQL, correcting queries, and selecting a final answer. The program determines when each step runs and which outputs are supplied to the next model call. CHESS assigns information retrieval, schema selection, SQL generation and revision, and candidate assessment to separate components. Each component has task-specific instructions: schema selection identifies relevant tables and columns, while generation receives the selected schema and retrieved context to construct SQL \citep{talaei_chess_2024}.
+
+Decomposition can be represented directly in intermediate SQL. AV-SQL generates \emph{Common Table Expressions (CTEs)} for chunks of the schema and checks their executability before final query generation \citep{pham_av-sql_2026}. A CTE is a named subquery introduced with a \texttt{WITH} clause that later parts of the query can reference. AV-SQL passes the executable CTEs, their execution results, and written rationales to its final generation stage, which composes the intermediate views into an answer query \citep{pham_av-sql_2026}.
+
+A staged workflow can also use fine-tuned models. BASE-SQL uses fine-tuned models within a pipeline of table selection, candidate generation, revision, and the combination of original and revised candidates into a final query \citep{sheng_base-sql_2025}. The workflow may include conditional branches rather than a strictly linear sequence. ReFoRCE generates and refines several candidates, then votes on their returned results; cases with tied highest vote counts undergo additional column exploration before final answer selection \citep{deng_reforce_2025}.
+
+In an \textbf{agentic loop}, the same model chooses successive actions using the question and accumulated reasoning and observations. The program executes the chosen actions and returns their results, but the model decides whether to inspect further information, revise its approach, or submit an answer. Within DSR-SQL's query-construction loop, for example, the model can extend a partial query, revise it, investigate unexpected results through exploratory queries, or finalize the answer. These decisions use the execution feedback obtained during construction \citep{hao_text--sql_2025}.
+
+Keeping reasoning, actions, and observations in one interaction history lets later decisions refer back to earlier findings, as in ReAct \citep{yao_react_2023}. Staged workflows can also pass interaction histories between components. The relevant distinction is whether the model chooses the next operation within the available action space or the program prescribes it. Recent text-to-SQL methods also train smaller models for such interaction: SQL-Trail uses 7B and 14B models \citep{hua_sql-trail_2026}, while TRUST-SQL studies 4B, 8B, and 14B variants \citep{jian_trust-sql_2026}.
+
+Some methods combine these arrangements. APEX-SQL retains separate schema-linking and SQL-generation stages while allowing agentic exploration within both \citep{cao_apex-sql_2026}. AutoLink uses an agentic loop for schema discovery, then passes the question and selected schema to a separate SQL-generation procedure. In the described generation setup, the schema-exploration history is not passed to the generator \citep{wang_autolink_2026}. The discovered schema is therefore reused, but the reasoning and observations behind its selection are not carried forward as an ongoing trajectory.
+
+Separate stages make the intended problem-solving procedure explicit through task-specific prompts and intermediate outputs. This work examines whether structured reasoning resembling these stages can be taught to a single model as an iterative problem-solving process. The aim is to connect schema interpretation, query construction, and revision through the model's reasoning and database observations, rather than prescribing their sequence through separate stage-specific prompts.
+
+\subsection{Query Refinement}
+\label{sec:execution-feedback}
+
+Execution feedback can guide both correction of candidate answers and exploration during query construction. In post-generation correction, a completed candidate is executed, and the query and feedback are supplied to a revision prompt. CHESS uses this procedure for candidates that raise an execution error or return an empty result \citep{talaei_chess_2024}.
+
+ReEx-SQL integrates execution into an ongoing reasoning trajectory. The model marks intermediate queries with \texttt{<intermediate\_sql>} tags. Generation pauses when such a query is complete; the query is executed, and the returned rows or error message are inserted before generation resumes \citep{dai_reex-sql_2026}.
+
+Exploratory queries gather information for constructing the answer, for example by inspecting stored values or checking relationships between tables. SQL-Trail illustrates this with trajectories that inspect distinct stored values and use the observations to construct and revise the answer query \citep{hua_sql-trail_2026}. DSR-SQL additionally summarizes the results of its initial probing queries into context for generation, while allowing further exploration during query construction \citep{hao_text--sql_2025}.
+
+Feedback still requires interpretation: an empty result may be a legitimate answer, while a nonempty result can reflect an incorrect filter or aggregation. Correction can also introduce errors: \citet{shen_study_2025} report cases where repair methods changed a correct query into an incorrect one. Their MapleRepair approach uses targeted error detection and repair rather than asking the model to revise every query indiscriminately. NL2SQLBench likewise measures correct-to-incorrect transitions separately from successful repairs, making harmful revisions visible alongside improvements \citep{hou_nl2sqlbench_2026}.
+
+A separate approach to improving accuracy is to generate several candidates and select among them. \textbf{Self-consistency} samples multiple reasoning paths and selects the answer supported by the most paths \citep{wang_self-consistency_2023}. In text-to-SQL, candidates can be grouped by their execution results, allowing different SQL formulations to support the same answer. When candidates disagree, CSC-SQL uses the two most frequent result groups to guide candidate revision, then applies another execution-result vote to select the final query \citep{sheng_csc-sql_2025}.
+
+ReViSQL adds a constraint check before voting. Its fine-tuned model generates multiple candidates, which are grouped by execution result. The corresponding pre-RL base model checks whether each group's queries satisfy the constraints in the question and supporting evidence. The largest retained group determines the selected answer; if all groups are rejected, voting falls back to the original groups \citep{zhu_revisql_2026}. This reconciliation step is introduced because frequently sampled answers can reflect interpretation habits learned from training data that do not fit the current question's explicit constraints \citep{zhu_revisql_2026}.
+
+To assess the potential of a generated candidate pool, \emph{pass@k} measures the proportion of questions for which at least one of $k$ generated candidates is correct \citep{talaei_chess_2024,hou_nl2sqlbench_2026}. It therefore represents the accuracy achievable with perfect candidate selection, providing a theoretical upper bound for practical selection methods.
+
+The reasoning and tool-use behaviour described above can be elicited through prompts or learned through model training. The following section introduces the training approaches used for text-to-SQL.
+
+\section{Training Text-to-SQL Models}
+
+\subsection{Supervised and Parameter-Efficient Fine-Tuning}
+
+\textbf{Supervised fine-tuning (SFT)} adapts a pretrained model using examples of inputs and desired responses \citep{ouyang_training_2022}. During training, the model's parameters are adjusted to increase the probability of the supplied response tokens given the input and preceding response tokens \citep{hu_lora_2022}. When the training tasks are expressed through natural-language instructions, this is commonly called \emph{instruction tuning} \citep{wei_finetuned_2022}.
+
+For text-to-SQL, the desired response can contain more than the final query. CodeS trains its generator to predict SQL from a question and database context \citep{li_codes_2024}. Struct-SQL trains on reasoning steps generated by another language model, followed by the SQL query, so both are part of the response it learns to produce \citep{thaker_knowledge_2026}. SQL-Trail uses multi-turn demonstrations in which reasoning and SQL actions respond to earlier execution observations \citep{hua_sql-trail_2026}. The supervision can therefore demonstrate query generation alone, reasoning followed by SQL, or continued reasoning and query construction after database interaction.
+
+\emph{Full fine-tuning} updates all model parameters. For large models, this requires substantial memory to hold the weights and the additional information needed to update them during training \citep{hu_lora_2022}. \textbf{Parameter-efficient fine-tuning (PEFT)} reduces the number of parameters that must be trained. One approach inserts small trainable modules, called \emph{adapters}, while keeping most pretrained parameters fixed. These additional parameters learn the task-specific adaptation \citep{houlsby_parameter-efficient_2019}.
+
+\textbf{Low-rank adaptation (LoRA)} also keeps the pretrained weights fixed, but learns compact adjustments to selected weight matrices \citep{hu_lora_2022}. Instead of learning an independent adjustment for every matrix entry, it represents the adjustment as the product of two smaller trainable matrices. Their shared dimension, called the \emph{rank}, controls the number of trainable parameters and the range of adjustments they can represent. The original weights and the learned adjustment jointly determine the model's output.
+
+\textbf{QLoRA} combines LoRA with \emph{quantization}, which represents weight values using fewer bits so that they occupy less memory. The pretrained weights are stored in a frozen 4-bit representation but dequantized to higher precision for computation. The LoRA adapters are also trained at higher precision \citep{dettmers_qlora_2023}. LoRA reduces the number of parameters being updated; quantization additionally reduces the memory needed to store the much larger pretrained model.
+
+\subsection{Knowledge Distillation}
+
+\textbf{Knowledge distillation} uses a teacher model to provide supervision for a student model. In the foundational formulation of \citet{hinton_distilling_2015}, the student learns to match the teacher's output probabilities. These \emph{soft targets} indicate which alternative answers the teacher considers plausible, rather than supplying only one expected answer. \textbf{Sequence-level distillation} instead uses complete sequences generated by the teacher as the target responses for supervised training \citep{kim_sequence-level_2016}.
+
+Synthetic training data can add reasoning to existing questions or provide new question--SQL pairs. OmniSQL constructs databases from web tables, generates SQL queries, and translates them into natural-language questions. It then adds teacher-generated CoT solutions, supplying the teacher with the question, schema, and initial SQL query \citep{li_omnisql_2025}. Several candidate solutions are generated and grouped by execution result, and a solution from the largest group is retained. Its final SQL can differ from the initial query, so this process can change the training answer as well as add reasoning \citep{li_omnisql_2025}.
+
+Decomposition can also structure the supervised reasoning itself. Struct-SQL prompts its teacher to write a query-plan-style sequence of table scans, filters, joins, and grouping operations, followed by the final SQL. The student is trained on both the written reasoning and the query \citep{thaker_knowledge_2026}. The plan is generated by the teacher, rather than extracted from a database engine. At inference, the student produces its own plan and SQL in a single response, without executing intermediate steps or entering a correction loop \citep{thaker_knowledge_2026}.
+
+PARSQL derives its structure from existing SQL annotations. It parses each query into an \emph{Abstract Syntax Tree (AST)}, a tree representation of the query's syntax, and extracts constraints and partial queries \citep{dai_parsql_2025}. These support two kinds of training data: additional question--SQL pairs based on partial queries, and explanations describing the steps needed to construct a query. The explanations are produced either by rules or by an LLM, giving separate PARSQL variants. The model is trained on separate question-to-SQL and question-to-explanation tasks \citep{dai_parsql_2025}.
+
+Tool-interaction demonstrations additionally show how reasoning continues after an observation. SQL-Trail generates teacher trajectories in which the model reasons, issues SQL queries, receives execution feedback, and eventually submits a final query. These trajectories are used for the student's initial supervised training \citep{hua_sql-trail_2026}. TRUST-SQL similarly generates demonstrations that include discovering schema metadata through tools before constructing and checking SQL \citep{jian_trust-sql_2026}. Unlike a written plan generated in one response, each demonstration includes actions and subsequent decisions made with the information returned by the database.
+
+SQL-Trail and TRUST-SQL retain trajectories whose final SQL matches the reference execution result \citep{hua_sql-trail_2026,jian_trust-sql_2026}; TRUST-SQL also checks the interaction format \citep{jian_trust-sql_2026}. Questions without an accepted trajectory are omitted from the training corpus, affecting which questions are represented.
+
+\subsection{Reinforcement Learning}
+
+\textbf{Reinforcement learning (RL)} trains a model using scores assigned to its generated responses or action sequences. The model acts as a \emph{policy}: given the current context, it determines the probabilities of the tokens that form a response or tool action. Training alternates between generating outputs, evaluating them with a \emph{reward}, and updating the policy to favour higher-reward behaviour \citep{shao_deepseekmath_2024}. Unlike SFT, the reward does not prescribe the exact response tokens the model should produce.
+
+\textbf{Reinforcement learning from human feedback (RLHF)} uses human assessments to learn a reward signal. In InstructGPT, human annotators rank alternative responses, and a reward model learns to predict their preferences. The language model is then trained to obtain higher scores from this reward model, following an initial SFT stage using human demonstrations \citep{ouyang_training_2022}. \textbf{Reinforcement learning with verifiable rewards (RLVR)} instead uses automatically checkable criteria. In text-to-SQL, a reward can be computed by executing the generated query and checking whether its result matches that of the reference SQL \citep{yao_arctic-text2sql-r1_2026}.
+
+\textbf{Proximal Policy Optimization (PPO)} updates the policy using rewarded outputs while discouraging excessively large changes to their probabilities in a single update. It commonly uses a learned \emph{value function} to estimate the expected reward, providing a baseline against which an output can be assessed \citep{schulman_proximal_2017}. \textbf{Group Relative Policy Optimization (GRPO)} replaces that learned baseline with a comparison among several responses sampled for the same question. For outcome-supervised training, each response receives a relative signal, called its \emph{advantage}: positive when its reward exceeds the group's average and negative when it falls below it. This avoids training a separate value model and reduces its associated memory cost \citep{shao_deepseekmath_2024}.
+
+Arctic-Text2SQL-R1 illustrates a simple text-to-SQL reward design. It starts from an OmniSQL checkpoint that has already undergone supervised fine-tuning, then applies GRPO. Its reward gives the highest score when execution results match those of the reference query, a smaller score when the query executes but its results differ, and zero when the query is invalid \citep{yao_arctic-text2sql-r1_2026}. In its core generation setting, the model produces reasoning and SQL without receiving intermediate execution results; database execution supplies the training reward rather than observations during reasoning.
+
+A reward for the final answer is an \emph{outcome reward}. It indicates whether a solution succeeded, but gives limited information about which intermediate decisions contributed to success or failure. \emph{Process rewards} instead assess intermediate steps \citep{shao_deepseekmath_2024}.
+
+Reward-SQL first teaches its generator to express solutions as a sequence of CTEs, then trains a \emph{process reward model (PRM)} to score those steps using the CTEs and their execution outputs \citep{zhang_reward-sql_2025_arxiv}. To obtain step labels, the authors sample and execute completions of partial queries. A step is labelled incorrect when none of the sampled completions reaches the reference result. The learned scores are used for RL training and can also rank candidates at inference time \citep{zhang_reward-sql_2025_arxiv}. The execution outputs are supplied to the scorer, rather than interleaved with the generator's reasoning.
+
+FineStep applies step-level rewards to tool-interaction trajectories. Alongside final-answer correctness, it checks whether intermediate actions are valid and non-repetitive. As a proxy for useful intermediate results, it measures \emph{cell-level recall}: the fraction of distinct reference-answer cell values present in an intermediate query's result \citep{dai_every_2026}. These signals support \emph{credit assignment}, in which individual steps receive different training signals according to their assessed contribution \citep{dai_every_2026}.
+
+\subsection{Comparing Supervised and Reward-Based Training}
+
+Supervised trajectory training provides demonstrations of reasoning and actions following observations. SQL-Trail's initial SFT stage, for example, trains the student on successful teacher interactions with the database \citep{hua_sql-trail_2026}. In \emph{on-policy} RL, the model instead generates solutions using its current policy, receives reward scores, and is updated before further solutions are sampled \citep{shao_deepseekmath_2024}. For an agentic model, this exposes training to contexts resulting from its own actions and mistakes, while a fixed SFT corpus supplies the contexts and responses demonstrated by the teacher.
+
+The two approaches also incur generation costs at different stages. Once teacher demonstrations have been generated and checked, SFT can reuse them across training epochs. On-policy RL repeatedly generates new solutions as the policy changes; execution-based text-to-SQL rewards additionally require running their queries against the database \citep{yao_arctic-text2sql-r1_2026}. SFT avoids this repeated rollout generation during training, but producing and selecting its teacher demonstrations can itself be expensive.
+
+Outcome-based GRPO has a further signal-efficiency limitation. If all sampled solutions (\emph{rollouts}) for a question receive the same reward, none scores above or below the group's average, so their relative advantages provide no reward-driven update signal \citep{shao_deepseekmath_2024}. With a binary correctness reward, this occurs both when all rollouts succeed and when all fail, despite the cost of generating and executing them. Additional reward components may distinguish these solutions, and a separate penalty for departing from a reference model can still contribute an update \citep{shao_deepseekmath_2024}. SFT's signal instead depends on the probability assigned to the target tokens, without requiring different outcomes among sampled solutions.
+
+Several text-to-SQL systems combine supervised demonstrations with RL. SQL-Trail first teaches multi-turn reasoning and tool use through teacher trajectories, then applies RL. To obtain informative advantages, it curates part of its RL dataset to favour questions for which sampled solutions include both successes and failures \citep{hua_sql-trail_2026}. TRUST-SQL likewise trains on exploration trajectories before applying RL. Its combined model outperforms its SFT-only model in the reported 4B ablation. In the RL-only variant, however, the authors observe that the model learns to retrieve the entire schema immediately rather than explore it selectively \citep{jian_trust-sql_2026}.
+
+Think2SQL directly compares SQL-only SFT, reasoning SFT, RL, and combined training. In its BIRD ablations at 3B and 7B, RL without prior task-specific SFT achieves higher average EX than SFT followed by RL. On several other benchmarks, combined training performs better \citep{papicchio_think2sql_2026}. Its models receive the question's gold tables in context, so the experiments examine query reasoning with the relevant tables already supplied \citep{papicchio_think2sql_2026}. SQL-Trail instead trains database interaction \citep{hua_sql-trail_2026}, while TRUST-SQL additionally requires schema discovery through tools \citep{jian_trust-sql_2026}. These studies therefore compare training approaches under different information and interaction settings.
+
+\section{Dataset Annotation Auditing}
+
+\subsection{Annotation Noise in Text-to-SQL Benchmarks}
+
+Noisy database contents and incorrect task annotations pose different problems. BIRD deliberately includes noisy stored values and questions requiring external knowledge \citep{li_can_2023}. Annotation problems include contradictions between a question and its supporting evidence, reference SQL that does not retrieve the requested answer, and ambiguity that permits different reasonable answers while the reference encodes only one interpretation \citep{jin_pervasive_2026}. \emph{Annotation auditing} checks whether the question, evidence, and reference query agree with one another and with the database contents.
+
+\citet{wretblad_understanding_2024} reviewed the 106 examples in BIRD's financial-domain development subset, together with 20 examples from each of four other domains. They released corrected variants that change either the reference SQL alone or both the SQL and question text. In the financial-domain evaluation, correcting the reference SQL changed the relative performance of prompting methods: zero-shot GPT-3.5 surpassed two more elaborate prompting methods using the same model. Thus, errors in the evaluation annotations affected which prompting method appeared most effective.
+
+Reference quality also matters during training. ReViSQL describes how an incorrect reference can give a low RL reward to a correct query, while rewarding one that reproduces the annotation error \citep{zhu_revisql_2026}. The same issue arises when teacher demonstrations are accepted by reference-result agreement: a valid generated query can be rejected for disagreeing with an incorrect reference. Auditing those annotations also requires checking the interpretation of the question, the supporting evidence, and relevant domain knowledge \citep{jin_pervasive_2026}.
+
+\subsection{Audited BIRD Datasets}
+
+Arcwise audited \textbf{BIRD Mini-Dev} and published its annotations and corrections in 2024.\footnote{\url{https://docs.google.com/spreadsheets/d/1IGm9Otruey60ujUnl8AOkepY3qgWHdFJHnX7hQGUeCw/edit}} The audit concerns the first Mini-Dev release, which contained 500 examples selected from BIRD Dev; removing two duplicate examples leaves 498 distinct questions \citep{jin_pervasive_2026}.
+
+\Needspace{3\baselineskip}
+Building on Arcwise's annotations, \citet{jin_pervasive_2026} identified and corrected additional errors. SAR-Agent produced diagnostic reports by querying the database; the authors checked the reported issues through independent review and verification queries, and manually investigated further examples for recurring errors. They released \textbf{Arcwise-Plat-SQL}, which corrects SQL annotations while preserving the original questions and evidence, and \textbf{Arcwise-Plat}, which also addresses ambiguities and errors in those inputs \citep{jin_pervasive_2026}. ReViSQL refers to the latter as \textbf{Arcwise-Plat-Full} and uses both releases for evaluation \citep{zhu_revisql_2026}.
+
+Separately, \citet{jin_pervasive_2026} re-evaluated 16 text-to-SQL systems on an original and corrected 100-question BIRD Dev subset. The corrections also revised schema metadata and added database records to distinguish correct from incorrect queries that previously returned the same results. Both accuracy and rankings changed under this combined intervention.
+
+ReViSQL additionally audits \emph{training} annotations. \citet{zhu_revisql_2026} construct \textbf{BIRD-Verified}, called \textbf{BIRD-Platinum} in the released data, a dataset of 2\,462 verified examples derived from an initial sample of 2\,500 BIRD training entries. An LLM reviewer flags potential errors, and SQL experts correct questions, supporting evidence, and reference queries. Independent expert verification follows, with disagreements resolved through further correction or adjudication. The process also specifies grading conventions and removes questions that cannot be answered from the available data \citep{zhu_revisql_2026}.
+
+The ReViSQL experiments also examine the effect of validation annotations on checkpoint selection. Selecting a checkpoint using the original noisy validation data led to lower accuracy on the corrected evaluation sets than selecting one using verified validation data \citep{zhu_revisql_2026}. Annotation quality therefore affects not only the reported evaluation scores, but also which checkpoint is selected during model development.
+
+\section{Summary and Thesis Positioning}
+
+\autoref{tab:concept-matrix} summarizes key concepts in selected text-to-SQL methods. The \emph{Training / prompting} column records task-specific SFT or RL, or prompt-based use without such updates, denoted by ICL. Here, ICL includes both zero-shot and few-shot prompting. Combined entries indicate that a method uses more than one of these approaches.
+
+The remaining columns describe specific parts of a method. An \emph{agentic loop} means that the same model chooses successive actions based on earlier observations. \emph{Schema linking} is marked when the SQL-generating component receives a question-specific pruned schema or can acquire schema details through tools. Identifying relevant elements only within reasoning over an already supplied full schema does not count. \emph{Knowledge distillation} denotes SFT on teacher-generated reasoning or tool-use trajectories, rather than final SQL alone. \emph{Annotation audit} concerns the correctness of dataset questions, evidence, and reference SQL, rather than filtering generated teacher trajectories.
+
+Parenthesized marks indicate that a feature applies with a qualification. PARSQL generates explanations either with rules or with an LLM; only the latter variant uses teacher-generated reasoning. Arctic-Text2SQL-R1 starts from an OmniSQL model that was already trained on teacher-generated reasoning, rather than adding a new distillation stage of its own.
+
+For CHESS, the schema-linking mark is parenthesized because it selects a subset of the schema in some settings but supplies the full schema in others. Its \emph{ICL (+ SFT)} entry reflects the use of a fine-tuned candidate generator in the lower-compute configuration. The annotation-audit mark refers to the authors' error analysis of 147 BIRD development questions, rather than an audit of training annotations.
+
+The parenthesized execution-feedback marks for CHESS and Reward-SQL distinguish their use of execution from feedback within an ongoing generation trajectory. CHESS uses execution to trigger revision of completed candidates, while Reward-SQL uses execution outputs to score query steps.
+
+\begin{sidewaystable}[p]
+    \footnotesize
+    \centering
+    \setlength{\tabcolsep}{4pt}
+    \renewcommand{\arraystretch}{1.08}
+    \newcolumntype{L}{>{\raggedright\arraybackslash}X}
+    \newcolumntype{P}{>{\raggedright\arraybackslash}p{3.05cm}}
+    \newcolumntype{C}{>{\centering\arraybackslash}p{2.15cm}}
+
+    \begin{tabularx}{\linewidth}{LPCCCCC}
+        \toprule
+        Method
+        & Training / prompting
+        & Agentic loop
+        & Schema linking
+        & Execution feedback
+        & Knowledge distillation
+        & Annotation audit \\
+        \midrule
+        \multicolumn{7}{l}{\textit{Prompted and inference-time methods}} \\
+        \addlinespace[2pt]
+
+        CHESS \citep{talaei_chess_2024}
+        & ICL (+ SFT) & & (\cmark) & (\cmark) & & (\cmark) \\
+
+        ReFoRCE \citep{deng_reforce_2025}
+        & ICL & & \cmark & \cmark & & \\
+
+        AutoLink \citep{wang_autolink_2026}
+        & ICL & \cmark & \cmark & \cmark & & \\
+
+        APEX-SQL \citep{cao_apex-sql_2026}
+        & ICL & \cmark & \cmark & \cmark & & \\
+
+        DSR-SQL \citep{hao_text--sql_2025}
+        & ICL & \cmark & \cmark & \cmark & & \\
+
+        \midrule
+        \multicolumn{7}{l}{\textit{Fine-tuned methods}} \\
+        \addlinespace[2pt]
+
+        Struct-SQL \citep{thaker_knowledge_2026}
+        & SFT & & & & \cmark & \\
+
+        PARSQL \citep{dai_parsql_2025}
+        & SFT & & \cmark & & (\cmark) & \\
+
+        Arctic-Text2SQL-R1 \citep{yao_arctic-text2sql-r1_2026}
+        & (SFT +) RL & & & & (\cmark) & \\
+
+        ReEx-SQL \citep{dai_reex-sql_2026}
+        & RL & \cmark & \cmark & \cmark & & \\
+
+        Reward-SQL \citep{zhang_reward-sql_2025_arxiv}
+        & SFT + RL & & & (\cmark) & \cmark & \\
+
+        SQL-Trail \citep{hua_sql-trail_2026}
+        & SFT + RL & \cmark & & \cmark & \cmark & \\
+
+        TRUST-SQL \citep{jian_trust-sql_2026}
+        & SFT + RL & \cmark & \cmark & \cmark & \cmark & \\
+
+        FineStep \citep{dai_every_2026}
+        & RL & \cmark & & \cmark & & \\
+
+        ReViSQL\textsuperscript{1} \citep{zhu_revisql_2026}
+        & RL & \cmark & & \cmark & & \cmark \\
+
+        \midrule
+        \textbf{This work}
+        & SFT & (\cmark) & (\cmark) & (\cmark) & \cmark & \cmark \\
+        \bottomrule
+    \end{tabularx}
+
+    \vspace{4pt}
+    \begin{minipage}{\linewidth}
+        \scriptsize\raggedright
+        \textsuperscript{1}ReViSQL represents its full-schema BIRD setting; its Spider~2.0-Snow evaluation also uses external schema filtering.
+    \end{minipage}
+    \caption{Core concepts in selected text-to-SQL methods.}
+    \label{tab:concept-matrix}
+\end{sidewaystable}
+
+This work shares supervised reasoning distillation with Struct-SQL \citep{thaker_knowledge_2026} and interaction-trajectory supervision with SQL-Trail and TRUST-SQL \citep{hua_sql-trail_2026,jian_trust-sql_2026}. Unlike the latter two, it evaluates trajectory SFT without a subsequent RL stage across four configurations. The parenthesized marks in its row reflect that agentic interaction, explicit schema linking, and execution feedback depend on the configuration; distillation and annotation auditing apply across all four.

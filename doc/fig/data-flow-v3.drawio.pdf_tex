@@ -1,0 +1,95 @@
+%% Creator: Inkscape 1.4.4 (dcaf3e7, 2026-05-05), www.inkscape.org
+%% PDF/EPS/PS + LaTeX output extension by Johan Engelen, 2010
+%% Accompanies image file 'data-flow-v3.drawio.pdf' (pdf, eps, ps)
+%%
+%% To include the image in your LaTeX document, write
+%%   \input{<filename>.pdf_tex}
+%%  instead of
+%%   \includegraphics{<filename>.pdf}
+%% To scale the image, write
+%%   \def\svgwidth{<desired width>}
+%%   \input{<filename>.pdf_tex}
+%%  instead of
+%%   \includegraphics[width=<desired width>]{<filename>.pdf}
+%%
+%% Images with a different path to the parent latex file can
+%% be accessed with the `import' package (which may need to be
+%% installed) using
+%%   \usepackage{import}
+%% in the preamble, and then including the image with
+%%   \import{<path to file>}{<filename>.pdf_tex}
+%% Alternatively, one can specify
+%%   \graphicspath{{<path to file>/}}
+%%
+%% For more information, please see info/svg-inkscape on CTAN:
+%%   http://tug.ctan.org/tex-archive/info/svg-inkscape
+%%
+\begingroup%
+  \makeatletter%
+  \providecommand\color[2][]{%
+    \errmessage{(Inkscape) Color is used for the text in Inkscape, but the package 'color.sty' is not loaded}%
+    \renewcommand\color[2][]{}%
+  }%
+  \providecommand\transparent[1]{%
+    \errmessage{(Inkscape) Transparency is used (non-zero) for the text in Inkscape, but the package 'transparent.sty' is not loaded}%
+    \renewcommand\transparent[1]{}%
+  }%
+  \providecommand\rotatebox[2]{#2}%
+  \newcommand*\fsize{\dimexpr\f@size pt\relax}%
+  \newcommand*\lineheight[1]{\fontsize{\fsize}{#1\fsize}\selectfont}%
+  \ifx\svgwidth\undefined%
+    \setlength{\unitlength}{384.2537384bp}%
+    \ifx\svgscale\undefined%
+      \relax%
+    \else%
+      \setlength{\unitlength}{\unitlength * \real{\svgscale}}%
+    \fi%
+  \else%
+    \setlength{\unitlength}{\svgwidth}%
+  \fi%
+  \global\let\svgwidth\undefined%
+  \global\let\svgscale\undefined%
+  \makeatother%
+  \begin{picture}(1,0.37475237)%
+    \lineheight{1}%
+    \setlength\tabcolsep{0pt}%
+    \put(0,0){\includegraphics[width=\unitlength,page=1]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.11906195,0.33961934){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 6\,601\end{tabular}}}}%
+    \put(0.11906195,0.31619731){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{BIRD Train (Filtered)}\end{tabular}}}}%
+    \put(0.11906195,0.29277529){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\citep{li_can_2023}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=2]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.11906195,0.22250922){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 2\,462\end{tabular}}}}%
+    \put(0.11906196,0.1990872){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{ReViSQL BIRD-Platinum}\end{tabular}}}}%
+    \put(0.11906195,0.17566517){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\citep{zhu_revisql_2026}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=3]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.45087395,0.2713051){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 7\,696\end{tabular}}}}%
+    \put(0.45087395,0.24788308){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Merged}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=4]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.28984754,0.2654496){\rotatebox{-90}{\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Normalized}\end{tabular}}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=5]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.64605748,0.2713051){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 7\,696\end{tabular}}}}%
+    \put(0.64605748,0.24788308){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Refined}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=6]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.86075936,0.2713051){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont $\sim$474 $-$1\end{tabular}}}}%
+    \put(0.86075936,0.24788308){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Fixed Discrepancies}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=7]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.45087395,0.13467663){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 6\,126\end{tabular}}}}%
+    \put(0.45087394,0.11125461){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Full Train Split}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=8]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.45087395,0.03708487){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 1\,569\end{tabular}}}}%
+    \put(0.45087395,0.01366285){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Full Dev Split}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=9]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.64605748,0.13467663){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 1\,949\end{tabular}}}}%
+    \put(0.64605747,0.11125461){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Used Train Split}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=10]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.64605748,0.03708487){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont 500\end{tabular}}}}%
+    \put(0.64605748,0.01366285){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Used Dev Split}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=11]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.86075936,0.13467663){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont $\sim$49 $-$6\end{tabular}}}}%
+    \put(0.86075936,0.11125461){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Audited Train}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=12]{fig/data-flow-v3.drawio.pdf}}%
+    \put(0.86075936,0.03708487){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{6.75pt}{8.1pt}\selectfont $\sim$47 $-$1\end{tabular}}}}%
+    \put(0.86075936,0.01366285){\makebox(0,0)[t]{\smash{\begin{tabular}[t]{c}\fontsize{7.5pt}{9pt}\selectfont\textbf{Audited Dev}\end{tabular}}}}%
+    \put(0,0){\includegraphics[width=\unitlength,page=13]{fig/data-flow-v3.drawio.pdf}}%
+  \end{picture}%
+\endgroup%

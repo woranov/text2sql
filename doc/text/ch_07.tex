@@ -1,0 +1,11 @@
+% !TeX root = ../thesis.tex
+
+\chapter{Conclusion}
+
+This work investigated how supervised fine-tuning on structured teacher trajectories affects text-to-SQL performance across different combinations of dynamic schema exploration and execution feedback. To construct the demonstrations, we audited and preprocessed dataset annotations, used reference-derived objectives to guide a teacher model, and assembled its reasoning and interactions into trajectories. Separate models were fine-tuned for four configurations, combining either a detailed schema or dynamic schema exploration with the presence or absence of SQL execution.
+
+On the audited evaluation set, the fine-tuned models with the default prompt outperformed the base model with comprehensive instructions in both configurations with SQL execution. With seven-candidate voting, all-tools achieved 82.33\% execution accuracy versus 78.31\% for the base model, and SQL-only achieved 84.14\% versus 80.72\%. The fine-tuned models scored lower than this baseline in the two configurations without SQL execution. These comparisons do not isolate fine-tuning from prompting, and differences between configurations cannot be attributed to tool access alone.
+
+The results also leave room for improvement. Comprehensive instructions further improved the tool-enabled fine-tuned models, indicating that trajectory supervision did not make explicit SQL guidance redundant. Moreover, some incorrectly selected answers had a correct query among the sampled candidates, making candidate selection another promising direction.
+
+The experiments are limited to one student backbone, a BIRD-derived evaluation set, and SQLite. Future work could assess the approach on other benchmarks, SQL dialects, and larger models, as well as investigate improved candidate selection and reinforcement learning following supervised fine-tuning. Overall, the results show that structured trajectory supervision can produce competitive text-to-SQL models, while its gains vary across the evaluated configurations. The examples also show that more explicit checking does not by itself ensure a correct answer.

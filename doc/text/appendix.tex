@@ -1,0 +1,67 @@
+% !TeX root = ../thesis.tex
+
+\appendix
+
+\chapter{Prompts}
+\label{app:evaluation-prompts}
+
+The templates use Jinja conditionals for configuration-specific tool instructions.
+
+\lstinputlisting[style=thesis-prompt,caption={Default evaluation system prompt template.},label={lst:eval-default-prompt}]{listings/eval-default-template.txt}
+
+\lstinputlisting[style=thesis-prompt,caption={Comprehensive evaluation system prompt template.},label={lst:eval-comprehensive-prompt}]{listings/eval-comprehensive-template.txt}
+
+\chapter{Trajectory Examples}
+\label{app:trajectory-examples}
+
+System prompts are omitted; the evaluation system prompts appear in \autoref{app:evaluation-prompts}. Evaluation user prompts include schema excerpts.
+
+\section{Training Trajectory for Question \#3385}
+\label{app:complete-hockey-trajectory}
+
+Assembled all-tools trajectory for question \#3385 from the merged training dataset.
+\input{fig/trajectory-hockey-complete}
+
+\clearpage
+\section{Evaluation Trajectories for Question \#1037}
+\label{app:q1037-trajectories}
+
+All-tools trajectories from \autoref{fig:q1037-trajectory-comparison}.
+
+\input{fig/trajectory-q1037-user}
+\Needspace{8\baselineskip}
+\noindent\textbf{Base model, comprehensive prompt}\par\smallskip
+\input{fig/trajectory-q1037-base-complete}
+\Needspace{8\baselineskip}
+\noindent\textbf{Fine-tuned model, default prompt}\par\smallskip
+\input{fig/trajectory-q1037-tuned-complete}
+
+\clearpage
+\section{Evaluation Trajectories for Question \#152}
+\label{app:q152-trajectories}
+
+All-tools trajectories from \autoref{fig:q152-trajectory-comparison}.
+
+\input{fig/trajectory-q152-user}
+\Needspace{8\baselineskip}
+\noindent\textbf{Base model, comprehensive prompt}\par\smallskip
+\input{fig/trajectory-q152-base-complete}
+\Needspace{8\baselineskip}
+\noindent\textbf{Fine-tuned model, default prompt}\par\smallskip
+\input{fig/trajectory-q152-tuned-complete}
+
+\clearpage
+\section{Evaluation Trajectories for Question \#192}
+\label{app:q192-trajectories}
+
+Fine-tuned all-tools and SQL-only trajectories from \autoref{fig:q192-trajectory-comparison}. Separate schema excerpts show the different initial contexts.
+
+\input{fig/trajectory-q192-user}
+\Needspace{8\baselineskip}
+\noindent\textbf{Fine-tuned model, all-tools}\par\smallskip
+\input{fig/trajectory-q192-all-tools-schema}
+\input{fig/trajectory-q192-all-tools-complete}
+\Needspace{8\baselineskip}
+\noindent\textbf{Fine-tuned model, SQL-only}\par\smallskip
+\input{fig/trajectory-q192-sql-only-schema}
+\input{fig/trajectory-q192-sql-only-complete}

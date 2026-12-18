@@ -1,0 +1,494 @@
+% !TeX root = ../thesis.tex
+
+\chapter{Methodology}
+
+We prepare and audit training and development data derived from the BIRD benchmark and fine-tune Qwen3.5-9B on teacher-generated conversations. These demonstrate SQL construction through explicit reasoning and, where tools are available, database interaction. The environment provides three tools: \texttt{search} retrieves candidate columns and their metadata, \texttt{get\_column\_info} inspects known columns, and \texttt{run\_sql} executes queries. Four configurations make these tools available in different combinations, including one without tools. When schema tools are unavailable, the model receives the full detailed schema; otherwise, it starts with a compact schema list and discovers additional column information through the available tools.
+
+Larger Qwen3.5 models generate the demonstrations using plans derived from prepared BIRD reference queries. The synthesis workflow guides the teacher through schema linking and SQL generation, while the teacher generates reasoning and chooses available tool actions within each stage. Accepted demonstrations must produce final SQL matching the reference execution result. After removing synthesis-only instructions and actions, the stage conversations are assembled into continuous student-training conversations. We train a separate adapter for each configuration and select checkpoints using a held-out development split whose databases are absent from training.
+
+\section{Data Collection and Preprocessing}
+
+\subsection{Datasets}
+
+Data preparation and development use examples originating in BIRD's training set \citep{li_can_2023}. Its real-world databases span domains such as sports, health care, and finance, requiring interpretation of both schema metadata and database contents. Each example contains a natural-language question, reference SQL, and supporting evidence. We use the 69 accompanying SQLite databases, totaling approximately 32.4\,GB, for query execution. Column descriptions supplied with BIRD provide the schema metadata presented to the model. Our annotations come from two releases over these databases:
+
+\begin{description}
+    \item[\textbf{BIRD-Filtered}]
+    An upstream filtered release retaining 6\,601 of the original 9\,428 training examples. The release removes annotations identified as inconsistent with the database schema or as failing to answer the question, excluding roughly 30\% of the original examples.\footnote{\url{https://huggingface.co/datasets/birdsql/bird23-train-filtered}}
+    
+    \item[\textbf{BIRD-Platinum (ReViSQL)}]
+    ReViSQL's audited release contains 2\,462 examples derived from BIRD training annotations.\footnote{\url{https://github.com/uiuc-kang-lab/ReViSQL/tree/main/data}}
+    Starting from a sample of 2\,500 examples, human reviewers corrected annotations, independently verified revisions, and resolved disagreements. The release contains verified or revised reference SQL, question text, and supporting evidence \citep{zhu_revisql_2026}.
+\end{description}
+
+\begin{wrapfigure}{r}{0.47\textwidth}
+    \centering
+    \includegraphics{fig/db_revisql_share_comparison.pdf}
+    \caption[Database representation comparison between ReViSQL and filtered BIRD.]{\small
+    Share of examples per database in filtered BIRD and ReViSQL.
+    Each point represents a database; dashed line indicates equal shares.}
+    \label{fig:db-revisql-share-comparison}
+\end{wrapfigure}
+
+ReViSQL retains a similar distribution of examples across databases to BIRD-Filtered (\autoref{fig:db-revisql-share-comparison}). Each database's share differs by at most 1.5 percentage points between the two releases.
+
+The two releases were initially merged and processed together, then split into training and development partitions by database. Generating teacher trajectories for the full training pool under all four configurations was too resource-intensive, so synthesis was restricted to the ReViSQL-origin subset, prioritizing its human-audited annotations. The development split retains examples from both sources.
+
+\WFclear
+
+\begin{figure}[!htbp]
+    \centering
+    \includegraphics{fig/schema_tokens_vs_num_columns.pdf}
+    \caption[Columns per database and required tokens.]{Columns per database and required tokens for basic and detailed schema representations. The basic representation includes table and column names with primary- and foreign-key indicators; the detailed representation adds data types, descriptions, and sample values. Token counts use the Qwen3.5 tokenizer.}
+    \label{fig:schema-tokens-vs-num-columns}
+\end{figure}
+
+\FloatBarrier
+
+The databases vary considerably in schema size. The median database contains 34 columns and the mean is 51, while the largest schemas contain several hundred columns. \autoref{fig:schema-tokens-vs-num-columns} compares the input lengths of basic and detailed schema representations. For example, \texttt{works\_cycles} has 455 columns: its detailed representation requires 44\,549 tokens, compared with 2\,141 for the basic representation. Supplying the full detailed schema avoids schema pruning but can require substantial input context for large databases. In the alternative setup, the model initially receives a compact list of all tables and columns, then acquires detailed metadata as needed through tools. This reduces the initial context size while making schema linking part of the model's ongoing interaction with the database environment.
+
+\WFclear
+\FloatBarrier
+
+\subsection{Data Preparation}
+
+\begin{figure}[htbp]
+    \centering
+    {\sffamily\footnotesize
+        \input{fig/data-flow-v3.drawio.pdf_tex}
+    }
+    \caption[Data flow and processing pipeline.]{Data flow and processing pipeline. Blue elements represent transformation steps modifying dataset annotations; $\sim$ indicates the number of entries edited, and $-$ indicates the number of entries excluded.}
+    \label{fig:data-flow}
+\end{figure}
+
+The two releases are processed into a shared annotation pool through SQL normalization, deduplication, refinement, and review. The prepared reference queries are later used to derive teacher-generation plans and check generated answers. \autoref{fig:data-flow} shows the processing steps and the number of examples retained, edited, or excluded at each stage.
+
+\paragraph{SQL Normalization.}\label{sec:sql-normalization}
+Each source release is normalized independently before merging. We use the Python package SQLGlot \citep{mao_sqlglot_2026} to parse the reference queries, resolve table and column references against the database schema, and rewrite the SQL into a consistent format. This includes matching identifier casing to the schema, qualifying column references, and simplifying expressions. The normalization rules also lift nested subqueries into CTEs where applicable, making intermediate computations explicit for subsequent teacher-plan generation. Custom rules replace selected date-extraction patterns with \texttt{STRFTIME}, including mistaken uses of \texttt{CAST(... AS DATE)} for year comparisons.\footnote{SQLite has no dedicated date type, so this cast performs a numeric conversion rather than extracting a date.} For some ReViSQL examples, we restore missing \texttt{LIMIT} clauses to specify the requested number of results.\footnote{ReViSQL uses subset-based grading for questions that request a selection from a larger set of valid rows \citep{zhu_revisql_2026}. The limit is recovered from the original query or the annotated size bound.}
+
+The source and normalized queries are executed against the local SQLite databases to check whether the transformation changes the returned result. If normalization fails or changes the result, it is retried with fewer transformation rules. This fallback was needed for 17 of the 1\,943 training examples used for teacher-trajectory synthesis.
+
+SQL execution results are stored as checksums so they can be reused when checking rewritten or generated queries. For final-answer verification, \emph{EX-like result checksums} follow BIRD's set-based comparison described in \autoref{sec:execution-accuracy}: row order and duplicate rows are ignored, while column order is preserved. Numerically equivalent values such as \texttt{1} and \texttt{1.0} are treated equally. A generated query's result is converted to a checksum and compared with the saved reference checksum, avoiding the need to store entire reference-result tables or execute the reference query again for every comparison.
+
+\paragraph{Dataset Merging.}
+The normalized releases contain 9\,063 source examples in total. Because the supplied ReViSQL identifiers do not provide a direct mapping to the original BIRD entries, we identify overlaps by matching the database identifier and question text. When an entry occurs in both sources, we retain the ReViSQL annotation. Because ReViSQL sometimes revises the question text, separate entries can still originate from the same original question, although they do not necessarily express the same request after revision. The 1\,367 overlaps reduce the combined pool to 7\,696 records: 5\,234 occur only in BIRD-Filtered, 1\,095 only in ReViSQL, and 1\,367 in both.
+
+\paragraph{SQL Refinement.}\label{sec:sql-refinement}
+The source queries use inconsistent conventions for aliases, date expressions, and text matching. Many contain uninformative table aliases such as \texttt{T1} and \texttt{T2}. Normalization can introduce further automatically generated aliases such as \texttt{\_u\_0} for extracted CTEs. Refinement gives these intermediate results descriptive names and standardizes query expressions for subsequent parsing and teacher-plan generation. It also addresses brittle text filters that can miss relevant records because of capitalization differences.
+
+\begin{figure}[!htbp]
+    \centering
+    \input{fig/sql-preprocessing-example}
+    \caption[Example of SQL normalization and refinement.]{SQL normalization
+    and refinement for a hockey question.}
+    \label{fig:sql-preprocessing-example}
+\end{figure}
+
+Following normalization and merging, GPT-5.4-mini proposes SQL revisions using the question, evidence, and metadata for columns referenced in the query. The prompt requests descriptive table and output-column aliases and removal of redundant aliases or clauses. Beyond the limited rule-based date rewrites, it asks the model to replace \texttt{SUBSTR} date extraction with \texttt{STRFTIME} where the stored format permits an equivalent expression. For text equality involving multi-word names, phrases, or addresses, it requests \texttt{LOWER()} on both the column and literal to reduce sensitivity to capitalization. This rule excludes identifiers such as UUIDs, hashes, and single-word codes.
+
+The proposals are parsed and executed, then compared with the preceding reference query. Of 7\,696 proposals, 7\,217 were accepted because their execution results matched, 475 returned different results, and 4 failed execution. For the latter two groups, the pipeline initially retains the preceding executable reference query rather than adopting the proposal.
+
+Alongside changes to text matching, refinement sometimes proposed corrections to logical errors in the source SQL. A changed execution result could therefore reflect either a correction to the reference query or an erroneous revision. The 475 result mismatches were collected for annotation review, using the question and evidence to determine which query answered the intended request.
+
+The hockey example in \autoref{fig:sql-preprocessing-example} shows an original query with four levels of \texttt{SELECT} statements and a repeated calculation of each player's total penalty minutes. Normalization lifts intermediate computations into CTEs. Refinement then replaces opaque or automatically generated names such as \texttt{\_u\_0} with descriptive names identifying the player totals, their maximum, and the qualifying players. For example, \texttt{max\_player\_pim\_total} names the CTE that computes the maximum total. These names make the intermediate computations easier to identify for teacher-plan generation.
+
+\FloatBarrier
+
+\paragraph{Discrepancy Audit.}\label{sec:discrepancy-audit}
+The 475 discrepancies were reviewed using the question, evidence, schema, original and proposed SQL, and execution results. For the LLM review, these results were supplied as previews. The audit identified missing or incorrect filters, incorrect aggregation and counting granularity, and inconsistencies between question text and supporting evidence. For example, counting joined records can differ from counting distinct entities, while a filter given in the evidence can contradict the question's stated condition.
+
+Of the 475 discrepancies, 155 were reviewed manually and the remaining 320 by GPT-5.4-mini. Review could select the preceding query, the proposed revision, or a replacement, and could also revise question text or evidence. Selected queries were executed before application. The audit applied changes to 474 entries, including changes to 474 SQL queries, 16 evidence fields, and 5 questions. Compared with the queries retained before the audit, 236 revised queries produced a different execution-result checksum; the other 238 retained the same checksum despite changes to the SQL text. One further entry was effectively excluded, as neither its original SQL nor the proposed correction provided a valid reference query.
+
+\paragraph{Dataset Splits.}\label{sec:train-dev-split}
+The processed annotation pool is partitioned by database with an approximately 80/20 target by example count. All examples from a given database belong to the same partition, leaving 6\,126 training examples across 57 databases and 1\,569 development examples across 12 other databases. The development data supports prompt development and checkpoint selection on databases absent from training. Both partitions originate in BIRD's official training set.
+
+To reduce the cost of repeated development evaluations, we select 500 examples from our development partition. Sampling is stratified by database to preserve the databases' relative representation in the larger partition. Subsequent annotation review reduces the selected dataset to 499 retained examples. A nested 200-question subset of the retained dataset is used for checkpoint selection.
+
+Final evaluation instead uses databases from BIRD's official development split.
+
+\paragraph{Final Annotation Audit.}\label{sec:final-audit}
+We manually reviewed annotation problems flagged during teacher-trajectory generation and model evaluation.
+
+For the \textbf{training data}, repeated failures during teacher-trajectory generation prompted inspection of the affected annotations. The aim was to resolve errors and ambiguities with minimal changes to the reference SQL, question, or evidence, so that a valid teacher trajectory could be generated and retained. The audit edited 49 entries, comprising 55 field changes: 26 SQL, 26 evidence, and 3 question edits.
+
+Six training entries were excluded because of unresolved annotation problems, including inconsistent film titles across tables and an unclear unit of selection, such as ZIP codes versus ZIP--area-code pairs. One of the 49 edited entries was subsequently excluded, leaving 48 edited entries with 54 field changes among the 6\,120 remaining usable training examples.
+
+For the \textbf{development data}, review focused on examples originating only in BIRD-Filtered, without a ReViSQL counterpart. Predictions from development runs that disagreed with the reference result were used to prioritize cases for inspection. Each decision considered the question and evidence, schema and database contents, and execution of the proposed reference SQL; agreement among models was not treated as proof that an annotation was wrong. Where the intended output was ambiguous, question text or evidence was clarified alongside the SQL.
+
+In total, 50 examples were reviewed. The development audit edited 47 entries, with 95 field changes: 39 SQL, 29 evidence, and 27 question edits. Two reference annotations were confirmed as correct. One example was excluded because a tie-preserving answer would return all 10\,000 suppliers, making it uninformative. This leaves 499 examples in the development dataset and 1\,568 in the full development partition.
+
+Teacher-trajectory generation uses the ReViSQL-origin training subset. All six training exclusions belong to this subset, reducing it from 1\,949 to 1\,943 source examples. The student-training conversations are subsequently assembled from accepted trajectories generated for these examples.
+
+\paragraph{Findings from Annotation Audits.}
+Several corrections concerned what a query counted. The \texttt{ProductVendor} table records product--vendor relationships, and some products have more than one preferred vendor. Joining through this table therefore repeats those products. A reference query counted the joined rows, while the question asked for products; the correction counted distinct product IDs instead. Similarly, counting survey-answer rows counted a question repeatedly when several respondents had answered it, rather than counting the distinct questions in the survey.
+
+Aggregation also required a clearly specified statistic and population. An annual-complaint question had a reference query that returned a separate fraction for each year: rows marked as closed with explanation divided by all joined complaint rows. The audit clarified that the intended output was one average of annual complaint counts across all calendar years represented in the data. Years with no qualifying complaints had to contribute zero rather than disappear from the average. Both the question and evidence were revised to specify this interpretation. \autoref{fig:annotation-audit-aggregation} shows the counting and annual-average cases. Ranking queries sometimes used \texttt{LIMIT 1} despite several entities sharing the requested extreme value. Those cases required preserving the tied answers or specifying a selection rule.
+
+\begin{figure}[!htbp]
+    \centering
+    \input{fig/annotation-audit-aggregation}
+    \caption[Counting and aggregation audit examples.]{Examples of annotation
+    corrections to counting and aggregation in BIRD-Filtered development examples. Relevant SQL clauses are highlighted;
+    aliases are abbreviated and omitted code is marked \texttt{[...]}.}
+    \label{fig:annotation-audit-aggregation}
+\end{figure}
+
+Stored value formats could invalidate otherwise plausible filters. For a question asking about incidents between 2010 and 2015, the reference compared dates stored as \texttt{YYYY/M/D} text with hyphenated \texttt{YYYY-MM-DD} bounds. A stored date beginning with \texttt{2015/} sorts after the upper bound \texttt{2015-12-31}, excluding dates from a year the question includes. The audit instead extracted the leading year and compared it numerically.
+
+The meaning of a string comparison also depended on what the question asked to distinguish. For the same author, \texttt{PaperAuthor.Name} contains both \texttt{Randall Davis} and \texttt{RANDALL DAVIS}. The question requests different written forms while excluding only the exact spelling \texttt{Randall Davis}. LLM refinement added \texttt{LOWER()} to the exclusion, incorrectly removing both variants. A teacher query returned the uppercase variant, revealing the discrepancy, and the final audit restored the original case-sensitive comparison.
+
+Broader matching was not always appropriate. The weather data contains both \texttt{Fog} and \texttt{Fog-Rain} categories. A teacher query interpreted a foggy day as any category containing \texttt{Fog}, whereas the evidence specified \texttt{LIKE 'fog'} without wildcards. That predicate excludes \texttt{Fog-Rain}; adding wildcards admits it and broadens the eligible weather records. \autoref{fig:annotation-audit-literals} contrasts this evidence-defined restriction with the refinement-induced name-matching error.
+
+\begin{figure}[!htbp]
+    \centering
+    \input{fig/annotation-audit-literals}
+    \caption[Literal-matching examples.]{Contrasting literal-matching examples
+    from teacher generation. The name-variant case shows a refinement-induced
+    error repaired in the final audit; the fog case illustrates how evidence can narrow an otherwise
+    plausible interpretation. Highlighting marks the contrasting predicates;
+    omitted code is indicated by \texttt{[...]}.}
+    \label{fig:annotation-audit-literals}
+\end{figure}
+
+The requested output also needed clarification. A request for a full name did not always specify whether to include the middle name or which order to use for separate name columns. The audit made those requirements explicit in the question or evidence. Boolean answers used both numeric \texttt{0}/\texttt{1} and literal \texttt{Yes}/\texttt{No} conventions. Returning the same status in a different representation, or returning name columns in a different order, does not match the reference under EX.
+
+Column descriptions helped distinguish columns with the same name but different meanings. A question requested the repository download time, identifying the repository through a solution-file path. Both \texttt{Repo} and \texttt{Solution} have a \texttt{ProcessedTime} column, but the description of \texttt{Repo.ProcessedTime} identifies it as download time. The reference selected \texttt{Solution.ProcessedTime}, so it returned the wrong quantity despite executing successfully. The audit changed the selected column to \texttt{Repo.ProcessedTime}, keeping the join to \texttt{Solution} only to locate the repository from the supplied path.
+
+\section{Agent Environment}
+
+The agent environment defines the database information and actions available to the model when answering a question. Each configuration supplies an initial schema representation and determines whether the model can request further metadata or execute SQL. Tool responses become part of the conversation, allowing subsequent reasoning to use the information obtained. Teacher-trajectory generation and model evaluation use these schema formats and tools; the additional planning and verification used to generate teacher trajectories are described in the following section.
+
+\subsection{Schema Representation}
+
+Schema metadata is presented as text in the model's context. We use two representations of the same database schema, differing in the amount of detail supplied for each column. \autoref{fig:schema-representation-formats} illustrates their formats.
+
+\begin{figure}[htbp]
+    \centering
+    \begingroup
+    \singlespacing
+    \fvset{vspace=0pt,breaklines=true,breakanywhere=true,
+        listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+    \boxlabel{Basic schema representation}
+    \begin{outerbox}[unbreakable]
+\begin{Verbatim}[commandchars=\\\{\},fontsize=\small]
+## Tables
+- table\_1(column\_1 [PK], column\_2 [FK], column\_3, ...)
+...
+\end{Verbatim}
+    \end{outerbox}
+
+    \boxlabel{Detailed schema representation}
+    \begin{outerbox}[unbreakable]
+\begin{Verbatim}[commandchars=\\\{\},fontsize=\small]
+## Table: table\_1
+- column\_1 [DATA\_TYPE, nullable] Description. | Samples: value\_1, ...
+- column\_2 [DATA\_TYPE, nullable] Description. | Samples: value\_1, ...
+PK: column\_1
+FKs: (table\_1.column\_2) -> (table\_2.column\_1)
+
+## Table: table\_2
+...
+\end{Verbatim}
+    \end{outerbox}
+    \endgroup
+    \caption{Basic and detailed schema representation formats.}
+    \label{fig:schema-representation-formats}
+\end{figure}
+
+\FloatBarrier
+
+The \textbf{basic representation} lists every table and its columns, marking primary-key and foreign-key columns with \texttt{PK} and \texttt{FK}. This gives the model a compact overview of the complete schema. Column meanings and stored value formats can then be investigated through the metadata tools, rather than supplying all column details in the initial prompt.
+
+The \textbf{detailed representation} adds data types, optional nullability markers, natural-language column descriptions, and up to three sample values per column. It also lists primary keys and explicit foreign-key mappings between tables. Descriptions explain what columns represent, while sample values indicate how information is stored, for example as textual categories or numeric codes. When supplied in full, this representation includes detailed metadata for all tables and columns without prior schema pruning.
+
+\subsection{Semantic Retrieval}
+
+With basic schema context, the model knows which columns exist but may need further information to identify those relevant to the question. The \texttt{search} tool retrieves candidate columns using keywords supplied by the model. Its index stores one text record per column, containing the database, table, and column names together with the column description. These records are encoded in advance and stored in Qdrant, a database supporting vector-based retrieval \citep{qdrant_documentation_2026}.
+
+\Needspace{4\baselineskip}
+An \emph{embedding} represents text as a numeric vector that can be compared with other text representations. For \textbf{dense retrieval}, an encoder maps both the search query and each column record to a fixed-length vector. Similarity between these vectors can indicate related meaning even when the texts use different words \citep{reimers_sentence-bert_2019}. Our implementation uses \nolinkurl{sentence-transformers/all-MiniLM-L6-v2},\footnote{\url{https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2}} a sentence-embedding model based on MiniLM \citep{wang_minilm_2020}. Records are ranked by cosine similarity.
+
+For \textbf{sparse retrieval}, vector dimensions correspond to vocabulary entries, with only a small subset assigned nonzero weights. We use \nolinkurl{prithivida/Splade_PP_en_v1},\footnote{\url{https://huggingface.co/prithivida/Splade_PP_en_v1}} a learned sparse model from the SPLADE family. Its BERT WordPiece vocabulary includes whole words and subword tokens, and query and column records are compared through the weights of shared vocabulary entries \citep{formal_distillation_2022}. SPLADE can also assign weight to vocabulary entries not present in the search query or column record, expanding lexical matching beyond the words explicitly supplied \citep{formal_distillation_2022}.
+
+The \textbf{hybrid search} combines the dense and sparse rankings using reciprocal rank fusion (RRF). Each candidate receives contributions based on its position in the two result lists, with higher-ranked matches contributing more \citep{cormack_reciprocal_2009}. In our implementation, each retriever supplies up to ten candidates, and Qdrant returns up to five highest-ranked columns after fusion. Searches are restricted to the question's database and can optionally be restricted to a named table.
+
+Search results contain the same column metadata as the detailed schema, with identifiers written as \texttt{table.column}. Sample values are included in the response but are not part of the text encoded for retrieval.
+
+\subsection{Tools}
+
+The model interacts with the database through three tools. Two provide column metadata: \texttt{search} finds candidates from keywords, while \texttt{get\_column\_info} inspects columns whose identifiers are already known. The third, \texttt{run\_sql}, returns observations from the database contents.
+
+\begin{description}
+    \item[\texttt{search}]\label{item:search} Takes a string of space-separated keywords and an optional table name to restrict the search. The hybrid retriever returns up to five candidate columns from the current database. For each, the response includes its \texttt{table.column} identifier, data type, description, and sample values.
+    \item[\texttt{get\_column\_info}]\label{item:get_column_info} Takes a list of column identifiers in \texttt{table.column} format and returns their detailed metadata. This provides direct lookup for columns the model already knows, supplying the same information as \texttt{search} without similarity-based retrieval. Invalid or unknown identifiers produce warning messages.
+    \item[\texttt{run\_sql}]\label{item:run_sql} Takes a SQL query and executes it against the current SQLite database through a read-only connection. Successful execution returns the total row count and a preview of at most ten rows, each represented as a tuple of values without column names. Execution failures return error feedback that the model can use to revise the query. The model can use execution to discover stored values and encodings, check join behaviour or intermediate calculations, and test candidate answer queries before finalizing its SQL.
+\end{description}
+
+\subsection{Configurations}
+\label{sec:agent-configurations}
+
+Four configurations determine how the model acquires column metadata and whether it can execute SQL while solving a question:
+
+\begin{description}
+    \item[\textbf{No-tools:}] The model receives the full detailed schema and generates its answer from the supplied context, without tool interaction.
+    \item[\textbf{Schema-only:}] Starting from the basic schema, the model can request column details through \texttt{search} and \texttt{get\_column\_info}. The model cannot execute SQL during generation.
+    \item[\textbf{SQL-only:}] The model receives the full detailed schema and can use \texttt{run\_sql} to inspect values, test candidate queries, and revise them using execution feedback.
+    \item[\textbf{All-tools:}] The model receives the basic schema and has access to all three tools, combining metadata retrieval with SQL exploration and query testing.
+\end{description}
+
+The configurations combine two choices: supplying detailed metadata upfront or acquiring it on demand, and making SQL execution available or unavailable.
+
+The \textbf{default prompt} is the concise task prompt used for the fine-tuned models. It specifies the available tools, general requirements for valid SQL, and the required reasoning and answer format. The base model is also evaluated with this prompt, enabling a same-prompt comparison within each configuration.
+
+The \textbf{comprehensive prompt} adds SQL-construction guidance informed by observed failure cases. This includes identifying the entity being counted, avoiding inflated aggregates after joins, handling NULL values, and preserving ties when required. In the primary comparison, the base model receives this prompt, giving it explicit access to important SQL rules reflected in the training examples. Supplementary evaluations also apply this prompt to the fine-tuned models. This guidance is separate from the question-specific supporting evidence supplied with BIRD annotations.
+
+The two system prompt templates are reproduced in \autoref{app:evaluation-prompts} (Listings~\ref{lst:eval-default-prompt} and~\ref{lst:eval-comprehensive-prompt}).
+
+\subsection{Answer Selection}
+\label{sec:candidate-selection}
+
+We use execution-result voting, the form of self-consistency described in \autoref{sec:execution-feedback}, to select an answer from multiple independently sampled trajectories. Each trajectory's final SQL is extracted from its \texttt{<answer>} block, parsed, and executed. Queries are grouped by their EX-like result checksums, and a query from the largest group is selected; a strict majority is not required. Ties between groups favour the group containing the earliest sampled candidate. The earliest candidate in the winning group supplies the returned SQL. Trajectories that fail, lack a correctly formatted answer, or contain SQL that cannot be parsed or executed do not vote. If no candidate is usable, no answer is selected.
+
+We use seven candidates per question for the main voting results, based on development-set performance.
+
+\section{Teacher-Trajectory Synthesis}
+
+\subsection{SQL-Based Planning}
+
+We decompose each reference SQL query into intermediate objectives that guide teacher-trajectory generation. We use SQLGlot to identify its subqueries, CTEs, and dependencies. Each intermediate query provides a candidate objective: a partial result needed to answer the original question. The final objective produces the complete answer. Some intermediate blocks use only columns already required by their dependency steps. If such a block has a single downstream consumer, we merge it into that step to reduce the number of synthesis stages.
+
+After merging, 419 of the 1\,943 eligible ReViSQL-origin training questions have multiple objectives (21.6\%), while 1\,524 have a single objective. Multi-objective plans contain two to four objectives. A single-objective plan addresses the original question directly; it can still involve several reasoning messages and tool interactions during trajectory generation.
+
+The planning model, Qwen3.5-122B-A10B, receives the question, basic schema, and extracted SQL steps. It produces an overall strategy in prose and a short, first-person reasoning cue for each objective. The prompt asks for these to read as thoughts naturally arising from the question and visible schema. It instructs the planner not to reveal stored encodings, constants, or domain definitions available only in that SQL. The same precomputed plan is used across tool configurations for a question.
+
+The hockey question from the earlier SQL-preprocessing example in \autoref{fig:sql-preprocessing-example} illustrates this process. Its three CTEs and final selection initially yield four candidate objectives. Merging reduces these to two: calculate each player's total penalty minutes across seasons, then identify the players with the highest total and retrieve their names and positions.
+
+\autoref{fig:trajectory-generation-start} shows how the supplied plan leads into the teacher's exploration. Starting from the first objective, the teacher interprets the question's \enquote{rule violations} as potentially referring to the \texttt{PIM} column and searches for metadata to check its meaning. For this trajectory, the teacher was not given the question's supporting evidence, which maps names and positions to \texttt{PlayerName} and \texttt{position\_info}, and \enquote{most rule violations} to \texttt{MAX(SUM(PIM))}.
+
+\begin{figure}[!htbp]
+    \centering
+    \input{fig/trajectory-tcolorbox}
+    \caption[Beginning of a teacher trajectory.]{Beginning of a teacher trajectory.
+    Green marks task information, purple the supplied plan and objective cue,
+    and yellow the teacher-generated reasoning and tool call.}
+    \label{fig:trajectory-generation-start}
+\end{figure}
+
+The reference SQL is used to construct the plan and to verify the teacher's outputs. The teacher generating the trajectory receives the prose plan and reasoning cues, but not the reference SQL or extracted SQL steps. At student evaluation, no reference-derived plan is supplied. Learning to generate reasoning and tool actions from the demonstrated trajectories is the focus of the fine-tuning.
+
+\FloatBarrier
+
+\subsection{Trajectory Generation}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics{fig/teacher-synth.drawio-v2.pdf}
+    \caption[Teacher-trajectory synthesis flow.]{Teacher-trajectory synthesis flow. Each objective passes through schema linking and SQL generation. The final query is checked against the reference result; successful trajectories are cleaned and assembled, while failed attempts may be retried or rejected.}
+    \label{fig:teacher-synth}
+\end{figure}
+
+For each planned objective, the teacher first identifies the required schema elements and then constructs a SQL query, as shown in \autoref{fig:teacher-synth}. The synthesis workflow runs these two stages in order and advances through the plan. Within each stage, the teacher reasons and chooses its tool actions over one or more responses. The recorded interactions form a trajectory leading to the final SQL answer.
+
+\paragraph{Stage Context.}
+Generation begins with the question and precomputed plan. The initial prompt supplies the basic schema when metadata tools are enabled and the detailed schema otherwise.
+
+The plan and reasoning cue act as an \emph{assistant prefill}: supplied opening text from which the teacher continues its reasoning. At the start of a trajectory, this contains a \texttt{Goal} describing the question, a numbered \texttt{Plan} for multi-objective questions, and an \texttt{Objective i/n} marker with the current reasoning cue. \autoref{fig:trajectory-generation-start} shows this supplied opening, followed by the teacher-generated reasoning and tool call in yellow. When progressing to a new objective, the linking prefill also carries forward the preceding SQL-generation reasoning before introducing the new objective.
+
+Assistant-prefix support was inconsistent across OpenRouter providers in our synthesis setup. We therefore supply the opening text through the prompt and instruct the teacher to begin its response with it. If the required opening is missing, the synthesis workflow returns a formatting error requesting a corrected response before proceeding. Tool calls must also be accompanied by non-empty reasoning. A call without it triggers feedback requesting a corrected response.
+
+When a new stage begins, its prompt includes a summary of the recorded interactions: selected and inspected columns with their metadata, executed SQL and result previews, queries submitted for completed objectives, and the latest relevant reasoning. SQL generation receives the preceding linking conclusions; a later objective also receives the earlier submitted queries. This carries the findings forward without repeating the entire conversation in each stage.
+
+\paragraph{Schema Linking.}
+Schema linking establishes which columns are needed for the current objective, how the relevant tables connect, and which stored values correspond to the question's conditions. With metadata tools enabled, the teacher can search for candidate columns and inspect their descriptions and sample values. With SQL execution enabled, it can also investigate database contents, for example to verify a categorical encoding or examine values matching a name. Otherwise, it works from the supplied schema and information carried forward from earlier objectives.
+
+The teacher ends the stage by calling the synthesis-only \texttt{note\_columns} action with its selected column identifiers. The linking record retains this selection together with the reasoning, inspected metadata, and exploratory queries for the subsequent SQL-generation stage.
+
+\paragraph{SQL Generation.}
+In the SQL-generation stage, the teacher constructs a query for the current objective using the linking conclusions and previous intermediate work. Metadata retrieval is confined to the linking stage. If \texttt{run\_sql} is enabled, the teacher can execute a draft, inspect its results or errors, and revise it before submission. It can also run diagnostic queries when an assumption about the data needs checking. Without execution access, it reasons about the query using the available context.
+
+The teacher finishes the stage by calling \texttt{submit\_sql} with the query. For the final objective, the prompt requires a \texttt{Review} section checking the query's logic and requested output. The submission action checks for the required completion marker and, on the final objective, the review heading. If either is missing, it returns feedback so the teacher can correct the submission. Successful submission records the query and ends the stage; execution-based verification follows separately. The \texttt{note\_columns} and \texttt{submit\_sql} calls are removed during conversation assembly.
+
+\paragraph{Objective Progression.}
+After submission, the synthesis workflow executes the query and compares its result with the reference for the current objective. An intermediate objective is checked against its extracted reference subquery; the final objective is checked against the complete reference query. Intermediate mismatches are recorded but do not prevent progression to the next objective.
+
+If objectives remain, generation continues with schema linking for the next one. The submitted query and previous findings are carried forward, allowing the teacher to build on intermediate computations when constructing the final answer. Once the final objective is submitted, the complete candidate trajectory is assessed for retention.
+
+\autoref{fig:teacher-sql-example} shows how the teacher builds the hockey example's final query from its intermediate work. The first objective aggregates penalty minutes by player. The final query incorporates that aggregation in a single CTE and selects all players whose totals match the maximum, retaining ties. Following the two-objective plan therefore does not require reproducing the prepared reference query's three-CTE structure.
+
+\begin{figure}[!htbp]
+    \centering
+    \input{fig/teacher-sql-example}
+    \caption[Teacher reasoning and SQL across two objectives.]{Teacher reasoning
+    excerpts and generated SQL for the hockey example's two objectives.}
+    \label{fig:teacher-sql-example}
+\end{figure}
+
+\FloatBarrier
+
+\Needspace{8\baselineskip}
+\paragraph{Verification and Retries.}
+The rule-based linking score checks whether the teacher selected the columns required by the plan, investigated relevant filter values when execution was available, and explored its selected columns when schema tools were available. For this last check, retrieving a column's metadata or successfully using it in exploratory SQL is sufficient. Unsuccessful tool calls, incomplete stage termination, and excessive exploration reduce the score. SQL candidates are assessed by execution success and agreement with their reference results.
+
+Generation begins with a single linking attempt using Qwen3.5-27B. If its score meets the lower bound, generation continues directly from that state. Otherwise, fallback linking candidates are generated and ranked by score. The general retry budget comprises two parallel candidates from Qwen3.5-27B, followed if needed by two from Qwen3.5-122B-A10B. If no linking candidate reaches the threshold, an available candidate can still be used to continue generation. Additional completion candidates are also generated if the final SQL fails BIRD's EX check, following the same general fallback budget. Completion retries can reuse the selected linking state. When a completion retry switches to the fallback teacher model, the initial linking stage is regenerated if its score is below the maximum.
+
+\Needspace{5\baselineskip}
+A trajectory is retained only if its final SQL executes successfully and matches the reference result under BIRD's EX comparison. If no acceptable trajectory is produced within the configured attempts, that question contributes no training conversation for the configuration.
+
+\paragraph{Teacher Guidance.}
+Supporting evidence is included conditionally during synthesis. It is generally withheld when SQL execution is available, encouraging the teacher to investigate stored values and encodings, and supplied when execution is unavailable. Selected question-level overrides also supply evidence where it defines necessary business semantics or conventions that the available tools cannot establish. Column mappings and value encodings may be recoverable from metadata or database contents; a question-specific definition may not be.
+
+The SQL-generation prompt also receives a reference-derived hint about empty results. If the complete reference query returns rows, the teacher is instructed to reconsider a candidate that returns none. If the reference result is empty, the prompt allows an empty answer as potentially valid. This uses the reference result's emptiness to guide generation without supplying its rows.
+
+Some questions repeatedly failed during trajectory generation, with recurring errors in aggregation, duplicate counting, treatment of entities without matching records, and interpretation of stored values or units. For selected cases, we added question-specific instructions emphasizing the relevant semantic constraints and clarified the teacher's plan. These instructions or plan changes are reflected in retained trajectories for ten questions, across 37 question--configuration pairs. Where the source annotation contributed to the problem, question text, evidence, or reference SQL was edited with minimal changes, as described in preprocessing. These interventions aimed to make valid trajectories obtainable for more questions.
+
+\paragraph{Teacher Reasoning.}
+Native thinking is enabled during teacher synthesis to help the model follow the synthesis instructions before writing its main response. This internal thinking is separate from the SQL-task reasoning requested in the response's \texttt{<reasoning>} blocks. Only this explicit task reasoning is retained for student supervision, together with database-tool interactions and the final SQL.
+
+During early development, the teacher sometimes mixed task reasoning with comments about recording a column selection or submitting a query to the synthesis workflow. We therefore request these comments inside dedicated XML tags, for example \enquote{\texttt{<note>}Let me note down these columns.\texttt{</note>}}. Cleanup removes both these tagged comments and the native thinking content. During student inference, the model generates task reasoning in its ordinary response with native thinking disabled.
+
+The teacher's sampling settings broadly follow Qwen's recommended thinking-mode preset for precise coding tasks,\footnote{Model cards: \url{https://huggingface.co/Qwen/Qwen3.5-27B};\newline\url{https://huggingface.co/Qwen/Qwen3.5-122B-A10B}.} using temperature 0.6, top-$p$ 0.95, and top-$k$ 20. Positive presence penalties were retained to discourage repetitive reasoning: 0.5 during linking and 1.5 during SQL generation, rather than the preset's zero.
+
+\subsection{Conversation Assembly}\label{sec:trajectory-assembly}
+Teacher synthesis produces separate conversations for the linking and SQL-generation stages of each objective. Student training instead requires one conversation beginning with the original question and ending with its SQL answer. Assembly removes the user prompts inserted at later stage boundaries and merges adjacent assistant reasoning messages, so intermediate work continues within the same conversation. The same staged synthesis is used for the no-tools configuration. Since its trajectories contain no database-tool interactions, assembly combines the stage outputs into a single assistant response.
+
+Cleanup removes temporary formatting warnings and malformed tool-call attempts, while preserving SQL execution errors and the teacher's subsequent corrections. Stage-completion calls such as \texttt{note\_columns} and \texttt{submit\_sql}, together with their protocol messages, are removed. Native thinking and tagged stage-management comments are discarded. Duplicate copies of stage headers, handoff text, and tool-call/response pairs are consolidated.
+
+\Needspace{21\baselineskip}
+\begin{wrapfigure}{r}{0.49\textwidth}
+    \centering
+    \input{fig/trajectory-generation-continuation}
+    \caption[Handoff to the next objective during teacher synthesis.]{\small
+    Handoff to Objective 2/2 during teacher synthesis. The preceding reasoning and submitted SQL are followed by the supplied objective cue and the teacher's continuation. Purple marks supplied or dictated content; yellow marks teacher-generated reasoning.}
+    \label{fig:trajectory-generation-continuation}
+\end{wrapfigure}
+
+The final submitted SQL is appended to the last assistant response in an \texttt{<answer>} block. Duplicate copies of that query are removed from the reasoning text. A later corpus review revealed that the cleanup process occasionally left an SQL introduction or correction in the reasoning section without its associated query. However, the complete SQL remained in the final answer.
+
+The initial user prompt is rebuilt from the source question and the configuration's schema representation, including evidence where it was supplied during synthesis. Stage-specific planning instructions are omitted; the assistant reasoning retains the demonstrated solution process. Export adds the task system prompt and definitions of the available tools. The assembled conversation for the hockey example appears in \autoref{app:complete-hockey-trajectory}.
+
+Each configuration yields its own corpus of exported conversations, with question coverage differing across configurations.
+
+\autoref{fig:trajectory-generation-continuation} shows how the hockey example continues from the first objective to the second. The previous stage's SQL reasoning and submitted query precede the \texttt{Objective 2/2} cue, followed by the teacher's reasoning about the columns needed for the new objective. In the assembled conversation, the \texttt{submit\_sql} call is removed and the query remains as an SQL code block within the reasoning.
+
+\clearpage
+
+\section{Model Training}
+
+We apply supervised fine-tuning to Qwen3.5-9B using the exported teacher conversations. The student is trained to produce reasoning, tool calls, and a final SQL answer under the corresponding configuration's schema and tool access.
+
+\subsection{Supervised Fine-Tuning Setup}
+
+\paragraph{Loss Masking.}
+The exported conversations are tokenized with Qwen's chat template, including the available tool definitions. Only assistant output contributes to the prediction loss: reasoning, tool-call names and arguments, the SQL answer, and output-format and end-of-message tokens. System instructions, user questions, and tool definitions and responses remain input context but are masked out of the loss.
+
+\paragraph{Adapter Setup.}
+We use QLoRA \citep{dettmers_qlora_2023}. The quantized base-model weights use 4-bit NormalFloat (NF4) storage with double quantization, with bfloat16 as the compute dtype for quantized layers. Only the LoRA adapters are trained.
+
+Adapters target the language model's attention and feed-forward projections, excluding the vision encoder. Gradient checkpointing is enabled to reduce memory use.
+
+\paragraph{Training Configuration.}
+We train a separate adapter for each of the four environment configurations. Each run starts from Qwen3.5-9B with newly initialized adapters and uses the full teacher conversations from the corresponding corpus. Each accepted conversation appears once per epoch.
+
+\autoref{tab:training-corpora} reports the number of conversations and sequence-length limit for each configuration. All retained conversations fit within these limits without truncation. The corpora contain 7\,395 conversations covering 1\,925 distinct questions; 1\,743 questions occur in all four. Since synthesis and export retain different questions in each configuration, the four training corpora are not identical.
+
+\begin{table}[!htbp]
+    \centering
+    \small
+    \begin{tabular}{lrr}
+        \hline
+        Configuration & Conversations & Sequence-length limit \\
+        \hline
+        All-tools & 1\,883 & 24\,576 \\
+        Schema-only & 1\,848 & 12\,288 \\
+        SQL-only & 1\,829 & 32\,768 \\
+        No-tools & 1\,835 & 32\,768 \\
+        \hline
+    \end{tabular}
+    \caption{Training corpus sizes and maximum sequence lengths.}
+    \label{tab:training-corpora}
+\end{table}
+
+\Needspace{3\baselineskip}
+All four runs use the settings in \autoref{tab:v17-training-settings} and run on a single NVIDIA A100 GPU with 80\,GB of memory. Checkpoints are saved every 50 optimizer steps for subsequent development evaluation.
+
+\begin{table}[!htbp]
+    \centering
+    \small
+    \begin{tabular}{ll}
+        \hline
+        Setting & Value \\
+        \hline
+        LoRA rank / $\alpha$ & 16 / 32 \\
+        LoRA dropout & 0.05 \\
+        Training epochs & 2 \\
+        Peak learning rate & $3\times10^{-5}$ \\
+        Optimizer & Paged AdamW, 8-bit \\
+        Learning-rate schedule & Cosine decay \\
+        Warmup & 5\% of training steps \\
+        Effective batch size & 8 conversations (8 accumulation steps of 1) \\
+        Model and data seeds & 42 \\
+        Checkpoint interval & 50 optimizer steps \\
+        \hline
+    \end{tabular}
+    \caption{Shared training settings for the four adapters.}
+    \label{tab:v17-training-settings}
+\end{table}
+
+\paragraph{Relative Loss Weights.}
+Early training attempts sometimes produced excessively long trajectories or repetitive tool-use loops. The weighting is intended to emphasize the terminal SQL answer and correctly formatted completion while retaining supervision of intermediate reasoning and tool use. Supervised tokens receive weight 1 by default. Reasoning and SQL in the final assistant response, reasoning/answer delimiters, and the final assistant end-of-message token receive weight 2. The weighted token losses are normalized within each conversation, and conversations contribute equally to the batch loss. For no-tools, all supervised tokens receive the same weight, so normalization makes this equivalent to uniform token weighting.
+
+\subsection{Development Evaluation}
+\label{sec:development-evaluation}
+
+Development evaluation uses the audited development dataset introduced in the data-preparation section: 499 questions from 12 databases absent from the training partition. A 200-question subset supports checkpoint selection; the retained adapters are then evaluated on all 499 questions.
+
+\paragraph{Development Inference.}
+Development runs supply supporting evidence. Sampling follows the precise-coding preset in Qwen's model card,\footnote{\url{https://huggingface.co/Qwen/Qwen3.5-9B}.} although we disable native thinking and retain explicit \texttt{<reasoning>} output. The settings are temperature 0.6, top-$p$ 0.95, top-$k$ 20, min-$p$ 0, presence penalty 0, and repetition penalty 1. Each assistant response has an 8\,192-token output limit and a 300-second generation timeout. Trajectories are limited to 35 assistant turns, and each \texttt{run\_sql} call to 60 seconds.
+
+Development scores use the answer-selection procedure in \autoref{sec:candidate-selection}. EX\%@1 scores the first sampled trajectory, while EX\%@$k$ uses execution-result voting over the first $k$ trajectories. The metrics are defined later in \autoref{sec:evaluation-metrics}.
+
+\begin{samepage}
+\paragraph{Checkpoint Selection.}
+For each configuration, we compare adapters saved after 250, 350, and 400 optimizer steps with the final adapter after two training epochs. Each checkpoint is evaluated on the 200-question subset with three sampled trajectories per question, measuring EX\%@1 and EX\%@3. The retained checkpoints are step 250 for all-tools and SQL-only, and step 350 for schema-only and no-tools. In every configuration, these checkpoints attain the highest scores on both metrics among the four evaluated checkpoints.
+\par
+\end{samepage}
+
+\begin{samepage}
+\paragraph{Development Comparison.}
+\autoref{tab:performance-bands-pivoted} compares the retained adapters with both base-model prompts on the full audited development dataset. Seven trajectories are sampled per question; voting over the first three, five, and seven is compared using the same candidate pool. Across the four fine-tuned configurations, mean accuracy is 75.75\%, 76.95\%, and 78.11\% with three, five, and seven candidates, respectively. Seven candidates give the highest mean accuracy among these tested populations. We therefore use EX\%@7 as the main voting result.
+\par
+\end{samepage}
+
+\begin{table}[!htbp]
+    \centering
+    \begingroup
+    \small
+    \setlength{\tabcolsep}{5pt}
+    \renewcommand{\arraystretch}{1.2}
+    \begin{tabular}{lcccccc}
+        \toprule
+        \textbf{Configuration}
+        & \multicolumn{2}{c}{\makecell{\textbf{Base}\\Default}}
+        & \multicolumn{2}{c}{\makecell{\textbf{Base}\\Comprehensive}}
+        & \multicolumn{2}{c}{\makecell{\textbf{Fine-tuned}\\Default}} \\
+        \cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-7}
+        & EX\%@1 & EX\%@7 & EX\%@1 & EX\%@7 & EX\%@1 & EX\%@7 \\
+        \midrule
+        No-tools & \textbf{70.14} & \textbf{\underline{75.95}} & 68.34 & \underline{75.55} & 66.13 & 75.55 \\
+        Schema-only & 65.73 & 70.94 & 68.14 & 72.95 & \textbf{69.54} & \textbf{74.75} \\
+        SQL-only & \underline{70.94} & 72.55 & 68.54 & 75.35 & \textbf{76.75} & \textbf{80.36} \\
+        All-tools & 70.34 & 74.15 & \underline{73.95} & 75.35 & \textbf{\underline{79.36}} & \textbf{\underline{81.76}} \\
+        \midrule
+        Average & 69.29 & 73.40 & 69.74 & 74.80 & \textbf{72.95} & \textbf{78.11} \\
+        \bottomrule
+    \end{tabular}
+    \endgroup
+    \caption[Execution accuracy on the internal-development dataset.]{Execution accuracy (\%) on the 499-question internal-development dataset. Bold marks the highest score for each configuration and metric across model--prompt settings; underlining marks the highest score in each column across configurations. Averages are across configurations.}
+    \label{tab:performance-bands-pivoted}
+\end{table}
+
+\begingroup
+\clubpenalty=10000
+With the default prompt, fine-tuning increases EX\%@1 from 70.34 to 79.36 for all-tools and from 70.94 to 76.75 for SQL-only. Schema-only also improves, whereas no-tools falls from 70.14 to 66.13. The same EX\%@1 pattern holds when comparing the fine-tuned models with the comprehensive-prompt base: all three tool-enabled configurations score higher, while no-tools scores lower. Seven-candidate voting increases accuracy for every setting in the table. For no-tools, the fine-tuned model's EX\%@7 ties the comprehensive-prompt base at 75.55 and remains below the default-prompt base at 75.95.
+\par
+\endgroup

@@ -1,0 +1,113 @@
+% !TeX root = ../thesis.tex
+% Content only: caption and label belong to the consuming chapter.
+% Development audit examples: bird-train-merged/6308 and /181.
+% Aliases are abbreviated; omitted code is marked [...].
+\begingroup
+\singlespacing
+\setlength{\parskip}{4pt}
+\fontsize{10}{12}\selectfont
+\raggedright
+\fvset{vspace=0pt,breaklines=true,commandchars=\\\{\},
+    fontsize=\fontsize{9}{10.5}\selectfont,
+    listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+
+\noindent\rule{\linewidth}{0.5pt}\par\smallskip
+\textbf{(a) Counting products after a vendor join}\par
+\textbf{Question.} How many high-class products are sold by preferred vendors?
+\par\textbf{Data context.} Some qualifying products have two preferred vendors and therefore two matching rows in \texttt{ProductVendor}.
+
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{Before final audit}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightBlue,
+        equal height group=audit-product-sql]
+\begin{Verbatim}
+SELECT \inlinehighlight{COUNT(p.Name)} AS product_count
+FROM ProductVendor AS pv
+JOIN Product AS p
+  ON p.ProductID = pv.ProductID
+  AND p.Class = 'H'
+JOIN Vendor AS v ON [...]
+  AND v.PreferredVendorStatus = 1;
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{After final audit}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple,
+        equal height group=audit-product-sql]
+\begin{Verbatim}
+SELECT \inlinehighlight{COUNT(DISTINCT p.ProductID)}
+FROM ProductVendor AS pv
+JOIN Product AS p
+  ON p.ProductID = pv.ProductID
+JOIN Vendor AS v ON [...]
+WHERE v.PreferredVendorStatus = 1
+  AND p.Class = 'H';
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\par
+Before the audit, the query counts a product once per matching vendor, so these products are counted twice. Counting distinct product IDs counts each product once.
+
+\smallskip
+\textbf{(b) Defining the statistic and its population}\par
+\textbf{Question.} Calculate the average number of complaints received from New Bedford each year which are closed with explanation.
+\par\textbf{Data context.} The complaint data includes 2011, but that year has no qualifying New Bedford complaints.
+
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{Before final audit (excerpt)}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightBlue,
+        equal height group=audit-annual-sql]
+\begin{Verbatim}
+SELECT
+  STRFTIME('%Y', e."Date received")
+    AS received_year,
+  CAST(\inlinehighlight{SUM(CASE}
+    WHEN LOWER(
+      e."Company response to consumer"
+    ) = LOWER('Closed with explanation')
+    THEN 1 ELSE 0
+  END) AS REAL)
+  \inlinehighlight{/ COUNT(e."Complaint ID")} AS average
+FROM callcenterlogs AS logs
+JOIN client AS c ON [...]
+JOIN events AS e ON [...]
+GROUP BY
+  STRFTIME('%Y', e."Date received");
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\linewidth}
+    \vspace{0pt}
+    \boxlabel{After final audit (excerpt)}
+    \begin{compactouterbox}[unbreakable,colback=BoxLightPurple,
+        equal height group=audit-annual-sql]
+\begin{Verbatim}
+WITH calendar_years AS (
+  SELECT DISTINCT
+    STRFTIME('%Y', "Date received") AS year
+  FROM events
+  [...]
+), annual_counts AS (
+  SELECT
+    STRFTIME('%Y', e."Date received") AS year,
+    \inlinehighlight{COUNT(DISTINCT e."Complaint ID")}
+      AS complaint_count
+  FROM events AS e
+  [...]
+  GROUP BY STRFTIME('%Y', e."Date received")
+)
+SELECT
+  \inlinehighlight{AVG(COALESCE(a.complaint_count, 0.0))}
+FROM calendar_years AS y
+\inlinehighlight{LEFT JOIN} annual_counts AS a
+  ON a.year = y.year;
+\end{Verbatim}
+    \end{compactouterbox}
+\end{minipage}\par
+Before the audit, the query divides matching rows by all joined complaint rows separately for each year. The revision averages distinct annual complaint counts across all represented years. The left join retains 2011, and \texttt{COALESCE} supplies its zero count. Question and evidence were revised accordingly.
+\par
+\smallskip\noindent\rule{\linewidth}{0.5pt}\par
+\endgroup

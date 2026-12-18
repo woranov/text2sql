@@ -1,0 +1,153 @@
+% !TeX program = pdflatex
+
+% Omit included PDFs' metadata, which can exceed PDF/A limits.
+\pdfsuppressptexinfo=8
+
+\newcommand{\sprache}{english}
+\newcommand{\druck}{oneside}
+
+\newcommand{\titel}{Training Iterative Reasoning for LLM-Based Text-to-SQL Tasks}
+\newcommand{\authorcontact}{wor4nov@gmail.com}
+
+
+% % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % %
+
+
+\documentclass[fontsize=12pt,BCOR=15mm,DIV=15,a4paper,headsepline,headings=small,\druck,openright,appendixprefix]{scrbook}
+
+\usepackage[onehalfspacing]{setspace}
+\raggedbottom
+\usepackage{emptypage}
+\makeatother
+\usepackage{parskip}
+
+\usepackage[utf8]{inputenc} % Zeichenkodierung
+\usepackage[T1]{fontenc} % Trennung von Wörtern mit Umlauten
+\usepackage{lmodern} % Latin Modern fonts
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage[\sprache]{babel}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage{xurl} % Permit long source URLs to wrap without margin overflow.
+\usepackage{csquotes}
+\usepackage{natbib}
+\bibliographystyle{apalike-ejor} % apalike extension: adds urls and doi to bibliography entries
+\usepackage{amsmath} % verbesserte mathematische Umgebung
+\usepackage{amsfonts} % zusätzliche mathematische Zeichen
+\usepackage{amssymb} % zusätzliche mathematische Zeichen
+\usepackage{amsthm} % zusätzliche mathematische Zeichen
+\usepackage{exscale} % Anpassung mathematischer Symbole an die Schriftgröße
+\usepackage{amstext} % \text in mathematischer Umgebung
+\usepackage{array} % Tabellen
+\usepackage{rotating} % rotierte Tabellen und Bilder
+\usepackage{pifont}
+\usepackage{makecell}
+% algorithm2e is part of texlive-science on Debian/Ubuntu. The thesis builds
+% without it until an algorithm environment is actually needed.
+\IfFileExists{algorithm2e.sty}{%
+  \usepackage[algoruled,algochapter]{algorithm2e}%
+}{%
+  \PackageWarningNoLine{thesis}{algorithm2e.sty not found; pseudocode environments are unavailable}%
+}
+\usepackage{verbatim} % Funktion zum Schreiben von unformatiertem Text
+\usepackage{fvextra}
+\usepackage[section]{placeins} % Verhindert das Wandern von floats in eine andere section
+\usepackage{color} % Farbiger Text
+\usepackage{graphicx} % Funktionen zum Einfügen von Bildern
+\usepackage{wrapfig} % Figures with surrounding text
+\usepackage{subfigure} % Anzeigen von Bildern aus mehreren Einzelbildern
+\usepackage{setspace} % Einstellen des Zeilenabstandes
+% pdfx loads xcolor and hyperref; pass their options first.
+\PassOptionsToPackage{table,xcdraw}{xcolor}
+\PassOptionsToPackage{urlcolor=black,plainpages=false,pdfpagelabels=true,colorlinks=true,linkcolor=black,citecolor=black,bookmarksopen=true}{hyperref}
+\usepackage[a-2b]{pdfx}
+\selectcolormodel{natural} % Preserve text highlights.
+\usepackage{fnpct}
+\usepackage{scrlayer-scrpage} % Koma für Kopfzeilen-Formatierung
+\usepackage[nounderscore]{syntax}
+\usepackage{tabulary} % bessere Tabellen
+\usepackage{tabularx} % bessere Tabellen
+\usepackage{longtable} % für Tabellen über mehrere Seiten
+\usepackage{array}
+\usepackage{paralist} % für kleine Einzüge mit \setdefaultleftmargin{0.5em}{}{}{}{}{}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage[table,xcdraw]{xcolor}
+\usepackage[hang]{footmisc} %Große Zahlen in Fußnoten
+\makeatletter
+\def\@makefnmark{\hbox{\textsuperscript\@thefnmark}}
+% \ohead{\leftmark} %Only chapter in header (not section!)
+\makeatother
+\let\footnotesize\small
+
+\input{styles/code}
+\input{styles/boxes}
+
+% Center single-line captions; justify longer captions with a small hanging indent.
+\KOMAoptions{captions=oneline}
+\setcapindent{1em}
+\setcaptionalignment{j}
+
+\newcommand{\cmark}{\ding{51}}
+\newcommand{\xmark}{\ding{55}}
+
+\renewcommand{\topfraction}{0.85} % Anteil einer Seite, die von Floats belegt sein darf (default 0.7)
+\renewcommand{\textfraction}{0.1} % Anteil einer Seite, die mindestens Text sein muss (default 0.2)
+\renewcommand{\floatpagefraction}{0.75} % Anteil einer Seite, die ein Float einnehmen darf, ohne auf die nächste Seite gesetzt zu werden (default 0.5)
+
+\hypersetup{
+    pdftitle={\titel},
+    pdfauthor={\authorcontact}
+}
+
+% Begin
+\begin{document}
+
+% Front Matter
+\pagestyle{empty}
+\pagenumbering{alph}
+
+\input{title}
+\cleardoublepage
+
+\input{text/abstract}
+\cleardoublepage
+
+\pagestyle{scrheadings}
+\clearscrheadfoot
+\ohead{\headmark}
+\ofoot{\pagemark}
+
+\frontmatter
+
+\tableofcontents
+\cleardoublepage
+
+\listoffigures
+\cleardoublepage
+
+\listoftables
+\cleardoublepage
+
+% Thesis
+\mainmatter
+\input{text/ch_01}
+\input{text/ch_02}
+\input{text/ch_03}
+\input{text/ch_04}
+\input{text/ch_05}
+\input{text/ch_06}
+\input{text/ch_07}
+
+% Bibliography
+\newpage
+\begingroup
+\setlength{\emergencystretch}{3em}
+\addcontentsline{toc}{chapter}{Bibliography}
+\bibliography{bibliography}
+\endgroup
+
+% Appendix
+\input{text/appendix}
+
+% End
+\end{document}

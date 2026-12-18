@@ -1,0 +1,163 @@
+% !TeX root = ../thesis.tex
+% Content only: the consumer owns the figure, caption and label.
+% Verbatim excerpts from selected vote@7 trajectories, Q192, original v17.
+% Both use default prompts, clean-canonical checkpoint250.
+% all-tools candidate1; sql-only candidate0; each in chunk_0006.parquet.
+% Assistant turn numbers count from one. [Evidence] is an editorial label.
+% SQL/schema whitespace is reflowed; every omitted span is marked [...].
+\begingroup
+  \renewcommand{\footnotesize}{\fontsize{10}{12}\selectfont}
+  \singlespacing
+  \renewcommand{\baselinestretch}{1}\footnotesize
+  \fvset{vspace=0pt,listparameters={\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}}}
+  \renewcommand{\boxlabel}[1]{%
+    \par\begingroup\raggedright\noindent\hspace*{3mm}%
+    {\footnotesize\bfseries\color{BoxLabelText}#1}\par\endgroup\nobreak
+  }
+  \boxlabel{User (Q192)}
+  \begin{tcolorbox}[enhanced,frame hidden,colback=BoxLightGreen,
+    boxsep=0pt,left=3mm,right=3mm,top=1.5mm,bottom=1.5mm]
+    \small
+    What is the average amount of loan which are still on running contract
+    with statement issuance after each transaction?
+    \par\medskip
+    \footnotesize\raggedright
+    {\bfseries\color{BoxLabelText}[Evidence]}
+    \texttt{status = 'C'} stands for running contract, OK so far;
+    \texttt{status = 'D'} stands for running contract, client in debt.
+    \texttt{'POPLATEK PO OBRATU'} stands for issuance after transaction
+  \end{tcolorbox}
+
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries Fine-tuned / All-tools\par\smallskip}
+    \boxlabel{Initial schema (excerpt)}
+    \begin{compactouterbox}[unbreakable]
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+\boxomission
+- account(account_id [PK],
+    district_id [FK], \inlinehighlight{frequency}, date)
+\boxomission
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Assistant (5)}
+    \begin{compactouterbox}[unbreakable]
+      \textbf{Tool call:} \texttt{search}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+keywords: "issuance statement payment"
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Tool}
+    \begin{compactouterbox}[unbreakable]
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+- trans.k_symbol [TEXT, nullable] .
+\boxomission
+"SLUZBY": stands for \inlinehighlight{payment for statement}
+\boxomission
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Assistant (7)}
+    \begin{compactouterbox}[unbreakable]
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT AVG(l.amount) as avg_loan_amount
+  FROM loan l
+  \inlinehighlight{JOIN trans t} ON l.account_id = t.account_id
+  WHERE \inlinehighlight{l.status = 'C'}
+    AND \inlinehighlight{t.k_symbol = 'SLUZBY'}
+)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Tool}
+    \begin{compactouterbox}[unbreakable]
+      {\scriptsize\ttfamily
+\begin{Verbatim}
+Showing 1 out of 1 total rows
+(179966.80890844102,)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Assistant (9)}
+    \begin{compactouterbox}[unbreakable]
+      The query shows there are \texthighlight{10,911 matching
+      loan-transactions (rows) but only 403 distinct accounts}.
+      \texthighlight{This is expected} because multiple transactions
+      can exist for the same account. \boxomission{}
+    \end{compactouterbox}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\linewidth}
+    \vspace{0pt}
+    {\small\bfseries Fine-tuned / SQL-only\par\smallskip}
+    \boxlabel{Initial schema (excerpt)}
+    \begin{compactouterbox}[unbreakable]
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+## Table: account
+\boxomission
+- frequency [TEXT] frequency of the acount
+  | Samples: 'POPLATEK MESICNE',
+    \inlinehighlight{'POPLATEK PO OBRATU'}, 'POPLATEK TYDNE'
+\boxomission
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Assistant (2)}
+    \begin{compactouterbox}[unbreakable]
+      \boxomission{} \texthighlight{Both 'C' and 'D' are considered
+      ``running contract''}. Let me check the frequency values in the
+      account table.
+      \medskip\par
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}
+  SELECT DISTINCT frequency
+  FROM account LIMIT 20
+)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Tool}
+    \begin{compactouterbox}[unbreakable]
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+Showing 3 out of 3 total rows
+('POPLATEK MESICNE',)
+('POPLATEK TYDNE',)
+(\inlinehighlight{'POPLATEK PO OBRATU'},)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Assistant (4)}
+    \begin{compactouterbox}[unbreakable]
+      \textbf{Tool call:} \texttt{run\_sql(sql:}\par
+      {\scriptsize\ttfamily
+\begin{Verbatim}[commandchars=\\\{\}]
+  SELECT AVG(l.amount)
+  FROM loan l
+  \inlinehighlight{JOIN account a} ON l.account_id = a.account_id
+  WHERE \inlinehighlight{l.status IN ('C', 'D')}
+    AND \inlinehighlight{a.frequency = 'POPLATEK PO OBRATU'}
+)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+    \boxlabel{Tool}
+    \begin{compactouterbox}[unbreakable]
+      {\scriptsize\ttfamily
+\begin{Verbatim}
+Showing 1 out of 1 total rows
+(192836.57142857142,)
+\end{Verbatim}
+      }
+    \end{compactouterbox}
+  \end{minipage}
+\par
+\endgroup

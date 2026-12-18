@@ -1,0 +1,272 @@
+% !TeX root = ../thesis.tex
+
+\chapter{Results}
+
+
+\section{Execution Accuracy}
+\label{sec:results-accuracy}
+
+In the primary comparison, the default-prompt fine-tuned models outperform the comprehensive-prompt base model in the two configurations with SQL execution: all-tools and SQL-only. They score lower in schema-only and no-tools. Explicit SQL guidance increases the base model's EX\%@7 in all four configurations, including from 70.28 to 78.31 in all-tools. \autoref{tab:model-tool-prompt-comparison-variant} also reports the results under the same prompt and the effect of comprehensive instructions after fine-tuning.
+
+\begin{table}[htbp]
+    \centering
+    \fontsize{10}{12}\selectfont
+    \setlength{\tabcolsep}{0pt}
+    \renewcommand{\arraystretch}{1.35}
+
+    \begin{tabular}{@{}l w{c}{8pt}
+          w{c}{25pt}@{\hspace{4pt}}w{c}{25pt} w{c}{26pt}
+          w{c}{25pt}@{\hspace{4pt}}w{c}{25pt} w{c}{10pt} w{c}{30pt}
+          w{c}{4pt}
+          w{c}{25pt}@{\hspace{4pt}}w{c}{25pt} w{c}{26pt}
+          w{c}{25pt}@{\hspace{4pt}}w{c}{25pt} w{c}{10pt} w{c}{30pt}@{}}
+        \toprule
+        \textbf{Configuration} &
+        & \multicolumn{7}{@{}c@{}}{\textbf{Base}} &
+        & \multicolumn{7}{@{}c@{}}{\textbf{Fine-tuned}} \\
+        \cmidrule(lr){3-9}\cmidrule(lr){11-17}
+        & & \multicolumn{2}{@{}c@{}}{Default}
+        & & \multicolumn{2}{@{}c@{}}{\makebox[0pt]{Comprehensive}}
+        & & Gain
+        & & \multicolumn{2}{@{}c@{}}{Default}
+        & & \multicolumn{2}{@{}c@{}}{\makebox[0pt]{Comprehensive}}
+        & & Gain \\
+        \cmidrule(lr){3-4}\cmidrule(lr){6-7}\cmidrule(lr){9-9}
+        \cmidrule(lr){11-12}\cmidrule(lr){14-15}\cmidrule(lr){17-17}
+        & & \makecell{EX\%\\@1} & \makecell{EX\%\\@7}
+        & & \makecell{EX\%\\@1} & \makecell{EX\%\\@7}
+        & & \makecell{pp\\@7}
+        & & \makecell{EX\%\\@1} & \makecell{EX\%\\@7}
+        & & \makecell{EX\%\\@1} & \makecell{EX\%\\@7}
+        & & \makecell{pp\\@7} \\
+        \midrule
+        No-tools &  & \textcolor{gray!50!black}{\textbf{71.69}} & \textcolor{gray!50!black}{75.90} &  & \textbf{69.68} & \textbf{78.92} &  & \(+\mathsf{3.01}\) &  & 65.66 & 74.70 &  & \textcolor{gray!50!black}{58.84} & \textcolor{gray!50!black}{71.49} &  & \(-\mathsf{3.21}\) \\
+        Schema-only &  & \textcolor{gray!50!black}{60.84} & \textcolor{gray!50!black}{67.87} &  & \textbf{66.06} & \textbf{71.29} &  & \(+\mathsf{3.41}\) &  & 62.05 & 69.28 &  & \textcolor{gray!50!black}{\textbf{66.67}} & \textcolor{gray!50!black}{\textbf{73.29}} &  & \(\underline{+\mathsf{4.02}}\) \\
+        SQL-only &  & \textcolor{gray!50!black}{\underline{73.29}} & \textcolor{gray!50!black}{\underline{78.92}} &  & 70.08 & \underline{80.72} &  & \(+\mathsf{1.81}\) &  & \textbf{\underline{76.31}} & \textbf{\underline{84.14}} &  & \textcolor{gray!50!black}{\textbf{\underline{79.92}}} & \textcolor{gray!50!black}{\textbf{\underline{86.14}}} &  & \(+\mathsf{2.01}\) \\
+        All-tools &  & \textcolor{gray!50!black}{59.24} & \textcolor{gray!50!black}{70.28} &  & \underline{71.69} & 78.31 &  & \(\underline{+\mathsf{8.03}}\) &  & \textbf{71.89} & \textbf{82.33} &  & \textcolor{gray!50!black}{\textbf{77.71}} & \textcolor{gray!50!black}{\textbf{84.94}} &  & \(+\mathsf{2.61}\) \\
+        \bottomrule
+      \end{tabular}
+      \caption[Execution accuracy by configuration and prompt]{Execution accuracy with both prompts and gains from additional instructions. Gains are Comprehensive minus Default, in percentage points (pp). Bold marks the higher accuracy comparing Base/Comprehensive with Fine-tuned/Default within each tool configuration and metric. Dark-gray scores are bold only when highest across all four model/prompt combinations within the same tool configuration and metric. Underlining marks column maxima, including gains.}
+      \label{tab:model-tool-prompt-comparison-variant}
+\end{table}
+
+\subsection{Comparison with the Comprehensive-Prompt Base Model}
+In all-tools, the fine-tuned model with the default prompt scores 82.33 EX\%@7, compared with 78.31 for the base model with the comprehensive prompt, a difference of 4.02 percentage points (pp). At EX\%@1, the two score 71.89 and 71.69, respectively, a net difference of one question.
+
+The fine-tuned SQL-only model also exceeds the base model with the comprehensive prompt, scoring 84.14 versus 80.72 EX\%@7 and 76.31 versus 70.08 EX\%@1. Schema-only and no-tools remain below their comprehensive-prompt base models on both metrics. Thus, the fine-tuned models outperform this baseline in the two execution-enabled configurations.
+
+\subsection{Fine-Tuning Under the Same Prompt}
+With the default prompt, all-tools improves from 70.28 to 82.33 EX\%@7, a gain of 12.05 pp. SQL-only improves from 78.92 to 84.14, gaining 5.22 pp. Both configurations also improve on the first sampled trajectory: all-tools rises from 59.24 to 71.89 EX\%@1, and SQL-only from 73.29 to 76.31. The gains are therefore present before voting as well as in the selected seven-candidate answers.
+
+Schema-only increases from 67.87 to 69.28 EX\%@7, whereas no-tools falls from 75.90 to 74.70. Their first-candidate scores follow the same directions. SQL-only remains the most accurate default-prompt configuration after fine-tuning, but all-tools closes much of the gap: their EX\%@7 difference narrows from 8.63 pp in the base model to 1.81 pp after fine-tuning.
+
+\subsection{Comprehensive Instructions After Fine-Tuning}
+The supplementary prompt comparison shows that explicit guidance remains useful for the tool-enabled fine-tuned models. Comprehensive instructions raise EX\%@7 from 82.33 to 84.94 for all-tools, from 69.28 to 73.29 for schema-only, and from 84.14 to 86.14 for SQL-only. They also improve EX\%@1 in each of these configurations.
+
+With comprehensive instructions, fine-tuned schema-only exceeds its comprehensive-prompt base model on both metrics: 66.67 versus 66.06 EX\%@1 and 73.29 versus 71.29 EX\%@7. Fine-tuned no-tools remains below both base-model prompt settings. Comprehensive instructions further reduce its accuracy, from 65.66 to 58.84 EX\%@1 and from 74.70 to 71.49 EX\%@7.
+
+SQL-only with comprehensive instructions achieves the highest observed accuracy: 79.92 EX\%@1 and 86.14 EX\%@7. Thus, although the comprehensive prompt was not used during fine-tuning, it improves on the strongest default-prompt fine-tuned result rather than becoming redundant after training.
+
+\FloatBarrier
+\section{Candidate Population and Answer Selection}
+\label{sec:results-candidate-selection}
+
+Voting over multiple trajectories improves accuracy, but leaves a gap between questions with a correct candidate and those for which voting returns a correct answer. \autoref{fig:eval-score-facets} shows how the results change when the first one, three, five, or seven sampled trajectories are used. Lines report selected-answer accuracy; crosses report EX-pass@$k$, the share of questions with at least one correct candidate in that pool. The crosses compare the fine-tuned model with the default prompt against the base model with comprehensive instructions.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics{fig/eval-score-facets.pdf}
+    \caption[Execution accuracy by candidate population]{Execution accuracy by tool configuration and candidate population. Lines show voting-based EX\%@$k$; crosses show EX-pass@$k$ for the base model with comprehensive instructions and the fine-tuned model with the default prompt.}
+    \label{fig:eval-score-facets}
+\end{figure}
+
+\subsection{Effect of the Candidate Population}
+All four default-prompt fine-tuned models improve at each tested population. All-tools rises from 71.89 EX\%@1 to 78.92 at $k=3$, 81.33 at $k=5$, and 82.33 at $k=7$. SQL-only rises from 76.31 to 80.32, 83.33, and 84.14, respectively. For both, the largest increment comes from moving from one to three candidates, with smaller gains thereafter. Voting also raises schema-only from 62.05 to 69.28 and no-tools from 65.66 to 74.70, without reversing their ordering relative to the base model with the comprehensive prompt.
+
+Across the evaluated settings, larger candidate populations generally improve voting accuracy, although some configurations plateau or fluctuate slightly.
+
+\subsection{Correct-Candidate Availability and Selection}
+For the default-prompt fine-tuned models, SQL-only reaches 94.38\% EX-pass@7: a correct answer occurs among the seven candidates for 470 of 498 questions. All-tools reaches 91.57\% (456 questions). These exceed the corresponding rates of 90.56\% and 90.36\% for the base model with the comprehensive prompt. In schema-only, both models have a correct candidate for 416 questions (83.53\%), despite different voting accuracies. In no-tools, the fine-tuned model has fewer questions with an available correct answer: 419 (84.14\%) versus 451 (90.56\%) for the base model with the comprehensive prompt.
+
+\paragraph{Correct Candidates Missed by Voting.}
+The gap between EX-pass@7 and EX\%@7 counts questions for which at least one correct candidate was generated, but voting returned an incorrect answer. For fine-tuned all-tools, this occurs in 46 of 88 voting failures; the remaining 42 have no correct candidate. The corresponding counts are 51 and 28 for SQL-only, 71 and 82 for schema-only, and 47 and 79 for no-tools. A correct candidate alone does not guarantee that its execution-result group wins the vote.
+
+Comparing the two prompts within each model and configuration, comprehensive instructions increase voting accuracy more than EX-pass@7 in seven of the eight comparisons, narrowing the gap between the metrics. For fine-tuned SQL-only, voting accuracy increases from 84.14\% to 86.14\%, even though EX-pass@7 decreases from 94.38\% to 93.37\%. Fine-tuned no-tools is the exception to the broader pattern: its EX-pass@7 rises from 84.14\% to 85.74\%, while voting accuracy falls from 74.70\% to 71.49\%.
+
+\FloatBarrier
+\section{Error Patterns}
+\label{sec:results-errors}
+
+Semantic errors form the largest component of EX\%@7 failures in all eight plotted settings. \autoref{fig:eval-error-ratios} decomposes the failures of the default-prompt fine-tuned models and the comprehensive-prompt base models using the LLM classifications described in Evaluation. Each bar's total width is the EX-incorrect share of all 498 questions. Each incorrect question contributes a total weight of one, split equally across its assigned groups. The \emph{Other} category combines trajectory failures, unresolved cases, and less frequent taxonomy groups.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics{fig/eval-error-ratios.pdf}
+    \caption[Error groups across tool configurations]{Decomposition of EX\%@7 failures for the base model with comprehensive instructions and the fine-tuned model with the default prompt. Shares use all 498 questions as the denominator; multi-group diagnoses receive fractional weights.}
+    \label{fig:eval-error-ratios}
+\end{figure}
+
+\subsection{Error Groups Across Configurations}
+\begingroup
+\setlength{\emergencystretch}{2em}
+For all-tools, the semantic-error share decreases from 15.5\% of all questions in the base model with the comprehensive prompt to 13.2\% in the default-prompt fine-tuned model. SQL-only is almost unchanged at 12.2\% versus 12.1\%. In the configurations without SQL execution, the corresponding shares are 20.0\% and 23.8\% for schema-only, and 12.7\% and 17.1\% for no-tools, with the fine-tuned model higher in both cases. These comparisons use the primary model and prompt pairing throughout.
+\par
+\endgroup
+
+The execution-error segments concern questions for which none of the seven candidates provides a usable execution result. Neither schema-only model has such a failure, despite lacking SQL execution tools. No-tools has only one for the base model and three for the fine-tuned model, corresponding to 0.2\% and 0.6\% of all questions. All-tools and SQL-only also have an executable candidate for every question.
+
+\paragraph{Benchmark-Related Mismatches.}
+The \emph{Not an Error} category remains visible even with audited annotations. Its weighted share decreases from 4.2\% to 3.0\% for all-tools and from 4.6\% to 1.8\% for SQL-only. In SQL-only, the largest decrease in the plotted failure share occurs in the NER-labelled component, while the semantic-error component changes little. As discussed in \autoref{sec:error-analysis}, some tie-handling differences classified as NER nevertheless violate the behaviour taught in fine-tuning and specified by the comprehensive prompt: preserving tied extrema unless the task requests otherwise.
+
+\paragraph{Paired Outcomes.}
+\autoref{fig:eval-paired-win-loss} separates gains and losses on individual questions, comparing the base model with comprehensive instructions against the fine-tuned model with the default prompt at EX\%@7. A win is a question answered correctly only by the fine-tuned model; a loss is one answered correctly only by the base model. Questions on which both models are correct or both are incorrect are omitted.
+
+Colours describe the incorrect answer in each pair. A question's weight is split equally across its distinct error groups. \emph{Other SQL} combines syntax, schema, logic, and miscellaneous errors; \emph{Other} includes unclassified cases and trajectory failures.
+
+For all-tools, the net gain of 20 correct answers combines 40 wins with 20 losses. SQL-only's net gain of 17 combines 39 wins with 22 losses. Conversely, schema-only still wins on 30 questions despite losing on 40, while no-tools wins on 21 and loses on 42. Thus, even positive net gains coexist with questions that only the base model answers correctly. Semantic errors form the largest components on both sides in every configuration. Convention and Other SQL errors contribute slightly more weight to wins than to losses in the tool-enabled configurations, although these components involve few questions.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics{fig/eval-paired-win-loss.pdf}
+    \caption[Paired wins and losses by configuration]{Paired wins and losses for the fine-tuned model with the default prompt against the base model with comprehensive instructions at EX\%@7. Bar totals count questions.}
+    \label{fig:eval-paired-win-loss}
+\end{figure}
+
+\FloatBarrier
+\subsection{Semantic Error Types in All-Tools}
+\autoref{fig:eval-semantic-errors} breaks down the semantic component for all-tools, comparing the base model with comprehensive instructions against the fine-tuned model with the default prompt. A question's semantic-group contribution is divided among its distinct semantic error types, retaining the same denominator of 498 questions. Projection errors, where the output columns or expressions do not answer the question, show the largest decrease: their weighted share falls from 6.1\% to 3.5\%. Wrong-count-object errors also decrease, from 2.0\% to 1.3\%.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics{fig/eval-semantic-errors.pdf}
+    \caption[Semantic error types in the all-tools configuration]{Semantic error types in EX\%@7 answers for the all-tools configuration, comparing the base model with comprehensive instructions against the fine-tuned model with the default prompt. Shares use all 498 questions as the denominator. A question's semantic-group weight is divided equally among its distinct semantic error types.}
+    \label{fig:eval-semantic-errors}
+\end{figure}
+
+Other semantic categories do not improve in parallel. The share attributed to improper conditions remains at approximately 3.7\%, and that attributed to incorrect table selection changes only slightly, from 1.9\% to 1.8\%. The share attributed to unaligned aggregation structure increases from 0.9\% to 2.1\%, covering errors involving the aggregation, grouping, or \texttt{HAVING} structure. Lower projection and counting shares are partly offset by the larger aggregation-structure share, while the condition-error share stays nearly unchanged. The first two examples below illustrate these contrasting changes: the fine-tuned model avoids a wrong-count-object error in one case but makes an aggregation-structure error in the other.
+
+\FloatBarrier
+\subsection{Contrasting Examples}
+The first two examples compare the selected seven-candidate answers from the all-tools runs, with comprehensive instructions for the base model and the default prompt for the fine-tuned model. A third example compares the fine-tuned all-tools and SQL-only configurations, both with the default prompt. The full trajectories are reproduced in \autoref{app:q1037-trajectories}, \autoref{app:q152-trajectories}, and \autoref{app:q192-trajectories}, respectively.
+
+In Question \#1037 (\autoref{fig:q1037-trajectory-comparison}), the fine-tuned model avoids a \emph{Wrong COUNT Object} error made by the base model. The question asks for the percentage of players born between 1987 and 1992 who preferred the left foot at least once across their season records. The base model counts attribute records rather than distinct players and checks the arithmetic of that record-level percentage, obtaining approximately 24.57\%.
+
+The supplied evidence is misleading here: its formula counts season records rather than distinct players. The fine-tuned model departs from that formula and follows the question's player-level requirement. It queries the number of records per player, confirms that players have repeated entries, and uses \texttt{COUNT(DISTINCT ...)} for both the eligible players and the subset with at least one left-foot record. Its correct result is approximately 28.87\%.
+
+\begin{figure}[p]
+    \centering
+    \input{fig/trajectory-q1037-comparison}
+    \caption[Question \#1037: wrong-count-object example]{Question \#1037: excerpts from trajectories selected by seven-candidate voting with all tools, comparing the comprehensive-prompt base model and default-prompt fine-tuned model. Added red highlighting marks key reasoning and SQL.}
+    \label{fig:q1037-trajectory-comparison}
+\end{figure}
+
+Question \#152 (\autoref{fig:q152-trajectory-comparison}) shows an \emph{Unaligned Aggregation Structure} error in the fine-tuned model's answer, while the base model's answer is correct. The question asks for the average 1995 crime count across districts with more than 4\,000 crimes in that year and at least one account opened from 1997 onwards. The base model uses \texttt{EXISTS} to identify qualifying districts, preserving one contribution per district to the average. The fine-tuned model joins districts to qualifying accounts, repeating each district's crime count once per matching account. It explicitly recognizes this repetition but incorrectly justifies averaging over district--account combinations. The resulting average is approximately 29\,670.45 instead of 9\,675.04.
+
+\begin{figure}[p]
+    \centering
+    \input{fig/trajectory-q152-comparison}
+    \caption[Question \#152: aggregation-structure example]{Question \#152: excerpts from trajectories selected by seven-candidate voting with all tools, comparing the comprehensive-prompt base model and default-prompt fine-tuned model. Added red highlighting marks key reasoning and SQL.}
+    \label{fig:q152-trajectory-comparison}
+\end{figure}
+
+\FloatBarrier
+Question \#192 (\autoref{fig:q192-trajectory-comparison}) illustrates a failure in fine-tuned all-tools alongside a correct SQL-only answer. The question asks for the average loan amount for running contracts whose accounts issue statements after each transaction. In SQL-only, the initial detailed schema lists \texttt{'POPLATEK PO OBRATU'} among the sample values of \texttt{account.frequency}. The model checks the stored values, joins \texttt{loan} to \texttt{account}, and filters for this frequency and both running-contract statuses, \texttt{C} and \texttt{D}. Its result, approximately 192\,836.57, matches the reference.
+
+The all-tools model starts with the basic schema, where \texttt{account.frequency} is visible by name but without its description or sample values. It first investigates \texttt{trans.operation}, finding no value matching \texttt{POPLATEK}. A subsequent search for ``issuance statement payment'' returns \texttt{trans.k\_symbol}, whose description identifies \texttt{SLUZBY} as payment for a statement. The trajectory never retrieves the metadata for \texttt{account.frequency}. Instead, it joins loans to transaction records with \texttt{k\_symbol = 'SLUZBY'} and includes only status \texttt{C}, despite the supplied evidence identifying both \texttt{C} and \texttt{D} as running contracts. It also observes 10\,911 joined rows for 403 distinct accounts but continues to average over the repeated loan amounts, returning approximately 179\,966.81.
+
+The all-tools result wins the vote with two of seven candidates, whereas six candidates support the correct SQL-only result. The trajectories illustrate how the two schema-access configurations expose different information during exploration. The independent status-filtering error also contributes to the incorrect query, so the outcome cannot be attributed solely to schema presentation.
+
+\begin{figure}[p]
+    \centering
+    \input{fig/trajectory-q192-comparison}
+    \caption[Question \#192: all-tools failure and SQL-only success]{Question \#192: excerpts from the selected seven-candidate trajectories of fine-tuned all-tools and SQL-only, both with the default prompt. Initial schema excerpts show information available before the first assistant turn. Added red highlighting marks key metadata, reasoning and SQL.}
+    \label{fig:q192-trajectory-comparison}
+\end{figure}
+
+\FloatBarrier
+\section{Estimated Inference Cost}
+\label{sec:results-cost}
+
+\autoref{fig:eval-cost-accuracy} plots execution accuracy against mean estimated API token cost per question, using the common input and output prices specified in \autoref{sec:inference-cost}. Each curve follows candidate populations of one, three, five, and seven, counting the cost of all sampled trajectories. The main curves compare the base model with the comprehensive prompt against the default-prompt fine-tuned models. The additional curve shows the fine-tuned SQL-only model with comprehensive instructions, the highest-accuracy configuration evaluated in this work.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics{fig/eval-cost-accuracy.pdf}
+    \caption[Execution accuracy and estimated inference cost]{Execution accuracy versus estimated API token cost per question for voting over one, three, five, and seven candidates.}
+    \label{fig:eval-cost-accuracy}
+\end{figure}
+
+The base model without tools is particularly competitive at low cost. Its four candidate populations all lie on the Pareto frontier: no evaluated alternative improves accuracy or cost without worsening the other. With seven candidates, it achieves 78.92 EX\%@7 at approximately USD~0.0042 per question. At comparable cost, fine-tuned SQL-only scores 76.31 EX\%@1 with the default prompt (USD~0.0039) and 79.92 EX\%@1 with comprehensive instructions (USD~0.0044). The base model's no-tools result also matches fine-tuned all-tools with three candidates, which costs approximately USD~0.0081 per question.
+
+Fine-tuned schema-only lies well below this frontier. Every point on its curve is dominated by base-model no-tools with a single candidate, which is both cheaper and more accurate. The latter reaches 69.68 EX\%@1 at approximately USD~0.0006, whereas even the seven-candidate fine-tuned schema-only result reaches only 69.28 EX\%@7 at approximately USD~0.0069.
+
+The higher-accuracy end of the main comparison is instead supplied by fine-tuned all-tools and SQL-only. Candidate population matters here as well: fine-tuned SQL-only with five candidates reaches 83.33 EX\%@5 at approximately USD~0.0186, exceeding fine-tuned all-tools with seven candidates at 82.33 EX\%@7 and USD~0.0188. The near-horizontal base-model all-tools curve after three candidates reflects the voting plateau already seen in \autoref{fig:eval-score-facets}.
+
+Comprehensive instructions further extend the fine-tuned SQL-only curve toward higher accuracy, with all four sampled points on the Pareto frontier. With three candidates, it achieves 82.93 EX\%@3 at approximately USD~0.0135, compared with 81.33 EX\%@5 at USD~0.0134 for fine-tuned all-tools. At seven candidates, it reaches the highest accuracy, 86.14 EX\%@7, at approximately USD~0.032 per question. Thus, this supplementary setting offers the strongest high-accuracy trade-offs, while the base model without tools remains competitive in the low-cost region.
+
+The fine-tuned models also take more assistant turns in all three tool-enabled configurations (\autoref{tab:mean-assistant-turns}).
+
+\begin{table}[htbp]
+    \centering
+    \begin{tabular}{@{}lrr@{}}
+        \toprule
+        \textbf{Configuration} & \makecell{\textbf{Base model}\\Comprehensive prompt} & \makecell{\textbf{Fine-tuned model}\\Default prompt} \\
+        \midrule
+        All-tools   & 5.72 & 7.82 \\
+        Schema-only & 2.44 & 3.69 \\
+        SQL-only    & 3.67 & 6.24 \\
+        \bottomrule
+    \end{tabular}
+    \caption[Mean assistant turns per trajectory]{Mean assistant turns per trajectory across 498 questions with seven candidates each, including unsuccessful attempts. A turn is one assistant message, including the final answer.}
+    \label{tab:mean-assistant-turns}
+\end{table}
+
+The accounting counts the full conversation input again at every assistant turn. In SQL-only, this includes the detailed schema supplied upfront, whereas all-tools starts with the basic schema and adds metadata returned by its tools. Initial schema size, accumulated history, and the number and length of assistant responses all contribute to the plotted costs.
+
+\FloatBarrier
+\section{Comparison with Published Methods}
+\label{sec:results-literature}
+\enlargethispage{\baselineskip}
+
+The best observed configuration in this work, the fine-tuned SQL-only model with comprehensive instructions and seven-candidate voting, reaches 86.14 EX\%@7 on Arcwise-Plat-Full. \autoref{tab:arcwise-full-literature-comparison} compares this result with scores reported by \citet{zhu_revisql_2026} on the same benchmark.
+
+\begin{table}[htbp]
+    \centering
+    \small
+      \small
+      \setlength{\tabcolsep}{4pt}
+      \renewcommand{\arraystretch}{1.3}
+      \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}Xcr@{}}
+        \toprule
+        \textbf{Method} & \textbf{Base model} & \textbf{Inference model}
+        & \makecell{\textbf{SQL}\\\textbf{candidates}}
+        & \textbf{EX\%} \\
+        \midrule
+        ReViSQL (high)\newline\citep{zhu_revisql_2026}
+          & Qwen3-235B-A22B & ReViSQL-235B-A22B & 129 & \textbf{93.78} \\
+        ReViSQL (low) & Qwen3-235B-A22B & ReViSQL-235B-A22B & 5 & 90.27 \\
+        OpenSearch-SQL\newline\citep{xie_opensearch-sql_2025}
+          & GPT-5.2 & GPT-5.2 & \emph{n/r} & 88.15 \\
+        ReViSQL (low) & Qwen3-30B-A3B & ReViSQL-30B-A3B & 5 & 86.21 \\
+        \rowcolor{blue!10}
+        \textbf{This work}\newline SQL-only,\newline comprehensive prompt
+          & Qwen3.5-9B & Fine-tuned Qwen3.5-9B & 7 & 86.14 \\
+        GenaSQL\newline\citep{donder_cheaper_2026}
+          & GPT-5.2 & GPT-5.2 & \emph{n/r} & 84.94 \\
+        Contextual-SQL\newline\citep{agrawal_open-sourcing_2025}
+          & Qwen2.5-Coder-32B-Instruct & XiYanSQL-32B\newline\citep{liu_xiyan-sql_2026} & \emph{n/r} & 79.12 \\
+        SHARE\newline\citep{qu_share_2025}
+          & GPT-5.2 & GPT-5.2 & \emph{n/r} & 75.70 \\
+        CSC-SQL\newline\citep{sheng_csc-sql_2025}
+          & Qwen2.5-Coder-32B-Instruct
+          & XiYanSQL-32B
+          & \emph{n/r} & 75.70 \\
+        \bottomrule
+      \end{tabularx}
+      \caption[Published results on Arcwise-Plat-Full]{Arcwise-Plat-Full scores reported by \citet{zhu_revisql_2026}. The model columns identify the backbone and inference generator. ReViSQL uses a pre-RL model for reconciliation; Contextual-SQL and CSC-SQL use separate selection or revision models; SHARE adds trained refinement models. \emph{n/r}: not reported in the cited comparison.}
+      \label{tab:arcwise-full-literature-comparison}
+\end{table}
+
+The score is numerically close to the 86.21\% reported for ReViSQL-30B-A3B in its five-candidate setting, compared with seven candidates here. It exceeds the listed GenaSQL score of 84.94\%, but remains below OpenSearch-SQL at 88.15\%. The highest score in the table is ReViSQL-235B-A22B at 93.78\%, using 129 candidates; the same model's five-candidate setting reaches 90.27\% \citep{zhu_revisql_2026}.
+
+\clearpage
