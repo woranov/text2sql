@@ -1,6 +1,10 @@
-# Training Iterative Reasoning for LLM-Based Text-to-SQL Tasks
+<h1 align="center">Training Iterative Reasoning for LLM-Based Text-to-SQL Tasks</h1>
 
-Code, data splits, evaluation notebooks, and [thesis PDF](doc/thesis.pdf) for comparing four tool configurations (`all-tools`, `schema-only`, `sql-only`, `no-tools`) in iterative LLM-based text-to-SQL reasoning with `Qwen3.5-9B`.
+<p align="center"><small><a href="doc/thesis.pdf">Thesis (PDF)</a></small></p>
+
+<hr>
+
+Code, data splits, and evaluation notebooks for comparing four tool configurations (`all-tools`, `schema-only`, `sql-only`, `no-tools`) in iterative LLM-based text-to-SQL reasoning with `Qwen3.5-9B`.
 
 ## Main results
 
